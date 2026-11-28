@@ -1,0 +1,340 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The demo build's gates (`tt_harness.demo_build`), on saved report fragments.
+
+The fragments under `tests/data/demo_build/` are real tool output: the Yosys netlists come
+from `scripts/demo_build_fixtures.py`; the nextpnr log and the Vivado reports are cut from
+the dvd_screensaver demo builds (25.175 MHz, `tests/data/demo_build/README.md`). Each bad
+case is the good fragment with one thing changed.
+
+The real builds are at the bottom, marked `toolchain` (openXC7) and `vivado`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+
+from tt_harness import clock_build as cb
+from tt_harness import demo_build, pool
+from tt_harness.build import BuildError, InputDriverError, TimingError
+from tt_harness.core import cdc, clocking
+from tt_harness.demo import validate
+from tt_harness.demo_build import CrossingError, ProjectClockError
+
+DATA = Path(__file__).parent / "data" / "demo_build"
+FEEDBACK = Path(__file__).parent / "data" / "mmcm_feedback"
+DVD = "tt07/tt_um_tinytapeout_dvd_screensaver"
+LOGO = "tt08/tt_um_tinytapeout_logo_screensaver"
+DEMOS = {
+    DVD: DATA / "tt07-dvd-screensaver-25175000.json",
+    LOGO: DATA / "tt08-logo-screensaver-31500000.json",
+}
+# The MMCM setting for 25.175 MHz from 100 MHz: 100 MHz * 9 / 35.75.
+DVD_ACHIEVED = Fraction(100_000_000 * 9 * 4, 143)
+LOG = Path("build.log")
+
+
+def _netlist(name: str) -> dict:
+    return json.loads((DATA / f"yosys-crossing-{name}.json").read_text())
+
+
+def _text(name: str) -> str:
+    return (DATA / name).read_text()
+
+
+def _vivado_out(tmp_path: Path, facts: str | None = None, **reports: str) -> Path:
+    """A Vivado run's out dir from the saved fragments, with any of them replaced."""
+    out = tmp_path / "vivado"
+    out.mkdir(parents=True)
+    files = {
+        "check_timing.rpt": _text("vivado-check-timing.rpt"),
+        "project-inputs.rpt": _text("vivado-project-inputs.rpt"),
+        "utilization.rpt": _text("vivado-utilization.rpt"),
+    }
+    files.update(reports)
+    for name, text in files.items():
+        (out / name).write_text(text)
+    return out
+
+
+def _vivado_verify(out: Path, facts: str | None = None):
+    return demo_build.vivado_verify(
+        out,
+        _text("vivado-facts.log") if facts is None else facts,
+        _text("dvd-top-instance.v"),
+        DVD_ACHIEVED,
+        LOG,
+    )
+
+
+def test_the_fixtures_are_valid_single_project_demo_json() -> None:
+    for project_id, path in DEMOS.items():
+        shuttle = project_id.split("/")[0]
+        doc = json.loads(path.read_text())
+        assert validate.validate(doc, shuttle) == []
+        assert len(doc["projects"]) == 1
+
+
+# Step 1: the four gates --------------------------------------------------------------------
+
+
+def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
+    # openXC7: the walk on Yosys's netlist.
+    good = demo_build.netlist_crossings(_netlist("good"), "crossing_fixture")
+    assert demo_build.check_netlist_crossings(good, LOG) == {"project->sys": 1, "sys->project": 5}
+    bad = demo_build.netlist_crossings(_netlist("bad"), "crossing_fixture")
+    with pytest.raises(CrossingError, match=r"4 path\(s\) .*not a source"):
+        demo_build.check_netlist_crossings(bad, LOG)
+    # The same netlist with the destination's mark removed: a marked source into a plain
+    # register is refused too.
+    stripped = _netlist("good")
+    for net in stripped["modules"]["crossing_fixture"]["netnames"].values():
+        if net["attributes"].get(cdc.CDC_ATTR) == cdc.CDC_SYNC:
+            net["attributes"] = {}
+    with pytest.raises(CrossingError, match="not a sync"):
+        demo_build.check_netlist_crossings(
+            demo_build.netlist_crossings(stripped, "crossing_fixture"), LOG
+        )
+
+    # Vivado: every endpoint between the clocks, and the paths from unmarked registers.
+    facts = _text("vivado-facts.log")
+    _vivado_verify(_vivado_out(tmp_path / "good"))
+    line = next(ln for ln in facts.splitlines() if ln.startswith("tt-harness cross: sys ->"))
+    unsynced = line.replace(f"role {cdc.CDC_SYNC}", "role none")
+    with pytest.raises(CrossingError, match="not a sync register"):
+        demo_build.parse_vivado(facts.replace(line, unsynced), DVD_ACHIEVED, LOG)
+    end = "tt-harness cross: end"
+    unmarked = "tt-harness cross unmarked: project -> sys start slot/counter_reg[0] end x_reg[0]"
+    with pytest.raises(CrossingError, match="starts at slot/counter_reg"):
+        demo_build.parse_vivado(facts.replace(end, f"{unmarked}\n{end}"), DVD_ACHIEVED, LOG)
+
+
+def test_unconstrained_domain_fails() -> None:
+    # openXC7: a clock net the pre-pack script did not constrain is timed at a default.
+    log = _text("nextpnr.log")
+    timing = demo_build.parse_nextpnr(log, DVD_ACHIEVED, LOG)
+    assert {"osc", "sys", "project"} <= set(timing)
+    clock_lines = [ln for ln in log.splitlines() if ln.startswith("tt-harness clock: domain sys")]
+    assert clock_lines
+    without_sys = "\n".join(ln for ln in log.splitlines() if ln not in clock_lines)
+    with pytest.raises(TimingError, match="unconstrained"):
+        demo_build.parse_nextpnr(without_sys, DVD_ACHIEVED, LOG)
+    # A domain's clock constrained at the wrong frequency (not the project clock).
+    sys_mhz = re.escape("50.0 MHz")
+    wrong = re.sub(rf"(tt-harness clock: domain sys .*?){sys_mhz}", r"\g<1>40.0 MHz", log)
+    assert wrong != log
+    with pytest.raises(TimingError, match="constrained at 40.0 MHz"):
+        demo_build.parse_nextpnr(wrong, DVD_ACHIEVED, LOG)
+    # No post-route report at all.
+    with pytest.raises(TimingError, match="post-route"):
+        demo_build.parse_nextpnr(log.replace("Info: Routing complete.", ""), DVD_ACHIEVED, LOG)
+
+    # Vivado: a check_timing item, a missing clock, a crossing not at the budget.
+    facts = _text("vivado-facts.log") + "\n" + _text("vivado-check-timing.rpt")
+    timing, _ = demo_build.parse_vivado(facts, DVD_ACHIEVED, LOG)
+    assert {"osc", "sys", "project"} <= set(timing)
+    with pytest.raises(TimingError, match="unconstrained: Vivado check_timing"):
+        demo_build.parse_vivado(
+            re.sub(r"checking no_clock \(0\)", "checking no_clock (3)", facts),
+            DVD_ACHIEVED,
+            LOG,
+        )
+    no_project = "\n".join(
+        ln for ln in facts.splitlines() if not ln.startswith("tt-harness clock: project ")
+    )
+    with pytest.raises(TimingError, match=r"no clock \['project'\]"):
+        demo_build.parse_vivado(no_project, DVD_ACHIEVED, LOG)
+    relaxed = re.sub(r"(tt-harness cross: .* requirement )[\d.]+", r"\g<1>40.000", facts, count=1)
+    with pytest.raises(TimingError, match="not the budget"):
+        demo_build.parse_vivado(relaxed, DVD_ACHIEVED, LOG)
+
+
+def test_clock_off_by_more_than_0_1_percent_fails(tmp_path: Path) -> None:
+    demo_build.check_clock(25_175_000, DVD_ACHIEVED, LOG)  # 0.0007% off
+    demo_build.check_clock(1_000_000, Fraction(1_001_000), LOG)  # exactly 0.1%: allowed
+    with pytest.raises(ProjectClockError, match="0.100%"):
+        demo_build.check_clock(1_000_000, Fraction(1_001_001), LOG)
+    with pytest.raises(ProjectClockError, match="stopped clock"):
+        demo_build.check_clock(0, Fraction(0), LOG)
+    # The solver refuses rather than substituting a nearby setting.
+    with pytest.raises(clocking.ClockError):
+        clocking.solve(100_000_000, 1_000_000)
+    # openXC7: the project clock constrained at another frequency than the setting's.
+    log = _text("nextpnr.log")
+    project_mhz = f"{float(DVD_ACHIEVED / 10**6)!r} MHz"
+    assert project_mhz in log
+    with pytest.raises(ProjectClockError, match="constrained at 25.2 MHz"):
+        demo_build.parse_nextpnr(log.replace(project_mhz, "25.2 MHz"), DVD_ACHIEVED, LOG)
+    # Vivado: the routed MMCM's dividers read back, and the project clock's period.
+    facts = _text("vivado-facts.log")
+    with pytest.raises(ProjectClockError, match="not the setting's"):
+        _vivado_verify(
+            _vivado_out(tmp_path / "mult"),
+            facts.replace("CLKFBOUT_MULT_F 9.000", "CLKFBOUT_MULT_F 9.125"),
+        )
+    period = re.search(r"tt-harness clock: project period ([\d.]+)", facts).group(1)
+    with pytest.raises(ProjectClockError, match="period 40.000"):
+        demo_build.parse_vivado(
+            facts.replace(f"project period {period}", "project period 40.000")
+            + _text("vivado-check-timing.rpt"),
+            DVD_ACHIEVED,
+            LOG,
+        )
+
+
+def _fake_decode(fasm: Path):
+    def decode(bit: Path, part: str, out: Path, log: Path) -> Path:
+        assert bit.is_file()
+        shutil.copyfile(fasm, out)
+        return out
+
+    return decode
+
+
+def test_feedback_and_input_gates_are_run(tmp_path: Path, monkeypatch) -> None:
+    # Feedback: the bitstream is decoded and the MMCM's CLKFBIN checked; a bad one is
+    # deleted and no arty_demo.bit is left.
+    log = tmp_path / "build.log"
+    log.write_text("")
+    bad_out = tmp_path / "bad"
+    bad_out.mkdir()
+    unchecked = bad_out / "arty_demo.unchecked.bit"
+    unchecked.write_bytes(b"bits")
+    monkeypatch.setattr(
+        cb, "decode_bitstream", _fake_decode(FEEDBACK / "arty-openxc7-internal-bad.fasm")
+    )
+    with pytest.raises(BuildError, match="feedback"):
+        demo_build.release_bitstream(unchecked, bad_out, log)
+    assert not unchecked.exists() and not (bad_out / "arty_demo.bit").exists()
+
+    good_out = tmp_path / "good"
+    good_out.mkdir()
+    unchecked = good_out / "arty_demo.unchecked.bit"
+    unchecked.write_bytes(b"bits")
+    monkeypatch.setattr(
+        cb, "decode_bitstream", _fake_decode(FEEDBACK / "arty-openxc7-zhold-good.fasm")
+    )
+    bitstream, source = demo_build.release_bitstream(unchecked, good_out, log)
+    assert bitstream == good_out / "arty_demo.bit" and bitstream.is_file()
+    assert "CLKFBOUT" in source
+
+    # Inputs (Vivado): the routed design's drivers of the project's inputs. The saved
+    # report passes; the same with one input driven by a LUT, or by a flop on sys, fails.
+    found = _vivado_verify(_vivado_out(tmp_path / "inputs-good"))
+    assert dict(found.input_drivers)["rst_n"].startswith("FD")
+    report = _text("vivado-project-inputs.rpt")
+    line = next(ln for ln in report.splitlines() if " ui_in net " in ln)
+    lut = re.sub(r"driver \S+ cell (\S+)", r"driver LUT3 cell \1", line)
+    lut = re.sub(r" clock \S+", "", lut)
+    with pytest.raises(InputDriverError, match="LUT3"):
+        _vivado_verify(
+            _vivado_out(
+                tmp_path / "inputs-lut", **{"project-inputs.rpt": report.replace(line, lut)}
+            )
+        )
+    sys_clk = re.sub(r" clock \S+", " clock sys_clk", line)
+    with pytest.raises(InputDriverError, match="sys_clk"):
+        _vivado_verify(
+            _vivado_out(
+                tmp_path / "inputs-sys", **{"project-inputs.rpt": report.replace(line, sys_clk)}
+            )
+        )
+
+    # Inputs (openXC7): the gate on Yosys's netlist, with the clock walked to the MMCM.
+    top_v = _text("dvd-top-instance.v")
+    netlist = json.loads(_text("yosys-project-inputs.json"))
+    from tt_harness import input_gate
+
+    nets = input_gate.input_nets(top_v, "project")
+    drivers = input_gate.yosys_drivers(netlist, demo_build.arty_demo.TOP, nets)
+    clocks = input_gate.yosys_driver_clocks(
+        netlist, demo_build.arty_demo.TOP, nets, clock_sources=(("MMCME2_ADV", "CLKOUT0"),)
+    )
+    expected = "project_clk"
+    summary = demo_build.gate_inputs(
+        top_v, drivers, clocks, expected, ("BUFGCE",), ("MMCME2_ADV", "CLKOUT0"), log, "openXC7"
+    )
+    assert {p for p, _ in summary} == {"ui_in", "uio_in", "ena", "rst_n"}
+    with pytest.raises(InputDriverError, match="project input"):
+        demo_build.gate_inputs(
+            top_v,
+            drivers,
+            clocks,
+            "slot_clock_clk0",
+            ("BUFGCE",),
+            ("MMCME2_ADV", "CLKOUT0"),
+            log,
+            "openXC7",
+        )
+
+
+# Resources --------------------------------------------------------------------------------
+
+
+def test_resources_are_read_from_both_tools() -> None:
+    vivado = demo_build.vivado_resources(_text("vivado-utilization.rpt"))
+    assert {"LUT", "FF", "RAMB36", "RAMB18", "BRAM_TILE"} <= set(vivado)
+    yosys = demo_build.yosys_resources(_text("yosys-utilization.txt"))
+    assert yosys["RAMB36"] > 0 and yosys["LUT"] > 0 and yosys["FF"] > 0
+
+
+def test_more_block_ram_than_the_part_is_specified_with_fails() -> None:
+    # The A7-35T has 50 36 Kb blocks (a RAMB18 is half of one). nextpnr-xilinx's chip
+    # database has the die's 75, so the build checks the part's figure itself.
+    assert demo_build.arty_demo.BLOCK_RAM_TILES == 50
+    demo_build.check_block_ram({"RAMB36": 34, "RAMB18": 32}, LOG)  # exactly 50
+    with pytest.raises(BuildError, match=r"52.5 block RAM tiles.*50"):
+        demo_build.check_block_ram({"RAMB36": 34, "RAMB18": 37}, LOG)
+    with pytest.raises(BuildError, match="no block RAM figures"):
+        demo_build.check_block_ram({"LUT": 1}, LOG)
+
+
+# The real builds ----------------------------------------------------------------------------
+
+BUILDS = [(DVD, 25_175_000), (LOGO, 31_500_000)]
+
+
+def _real_build(tmp_path: Path, project_id: str, toolchain: str) -> demo_build.DemoBuildResult:
+    try:
+        sources = pool.load_sources(project_id)
+    except FileNotFoundError as e:
+        pytest.skip(f"{project_id} is not fetched: {e}")
+    return demo_build.build(
+        project_id, DEMOS[project_id], "arty", toolchain, tmp_path / toolchain, sources=sources
+    )
+
+
+def _check(result: demo_build.DemoBuildResult, clock_hz: int) -> None:
+    assert result.bitstream.is_file()
+    assert result.clock_hz == clock_hz
+    assert abs(result.achieved_clock_hz - clock_hz) <= Fraction(clock_hz, 1000)
+    assert {"osc", "sys", "project", "sys->project", "project->sys"} <= set(result.timing)
+    assert all(d.met for d in result.timing.values())
+    assert "CLKFBOUT" in result.feedback_source
+    assert {p for p, _ in result.input_drivers} == {"ui_in", "uio_in", "ena", "rst_n"}
+    assert result.resources["RAMB36"] + result.resources["RAMB18"] / 2 <= 50
+    record = json.loads(demo_build.record_path(result.bitstream.parent).read_text())
+    assert record["bitstream_sha256"]
+
+
+@pytest.mark.toolchain
+@pytest.mark.parametrize(("project_id", "clock_hz"), BUILDS)
+def test_openxc7_demo_build(tmp_path: Path, project_id: str, clock_hz: int) -> None:
+    result = _real_build(tmp_path, project_id, "openxc7")
+    _check(result, clock_hz)
+    assert demo_build.LIMIT_NO_HOLD in result.limitations
+
+
+@pytest.mark.vivado
+@pytest.mark.parametrize(("project_id", "clock_hz"), BUILDS)
+def test_vivado_demo_build(tmp_path: Path, project_id: str, clock_hz: int) -> None:
+    if demo_build.tools.vivado_settings() is None:
+        pytest.skip(f"Vivado is not installed at {demo_build.tools.VIVADO_SETTINGS}")
+    result = _real_build(tmp_path, project_id, "vivado")
+    _check(result, clock_hz)
+    assert result.timing["project"].hold_slack_ns is not None

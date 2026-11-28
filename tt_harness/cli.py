@@ -10,9 +10,20 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from tt_harness import __version__, build, fetch, manifest, pool, prescreen, reference, verdict
+from tt_harness import (
+    __version__,
+    build,
+    demo_build,
+    fetch,
+    manifest,
+    pool,
+    prescreen,
+    reference,
+    verdict,
+)
 from tt_harness.compare.recorder import frame_length
 from tt_harness.core.stimulus import RESET_CLOCKS
+from tt_harness.demo.validate import DemoError
 from tt_harness.host import frame
 from tt_harness.host import run as hw
 from tt_harness.tools import REPO
@@ -97,6 +108,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="default: <repo>/build/compare/<board>-<toolchain>/<shuttle>/<macro>",
     )
     bc_p.set_defaults(func=_cmd_build_compare)
+
+    bd_p = sub.add_parser(
+        "build-demo",
+        help="build the demo bitstream (HarnessSoC with one project) and check every gate",
+    )
+    bd_p.add_argument("project", metavar="SHUTTLE/MACRO")
+    bd_p.add_argument(
+        "--demo", required=True, type=Path, help="demo.json with one entry, for this project"
+    )
+    bd_p.add_argument("--board", required=True, choices=sorted(demo_build.BOARDS))
+    bd_p.add_argument("--toolchain", required=True, choices=demo_build.TOOLCHAINS)
+    bd_p.add_argument(
+        "--jobs", type=_positive_int, default=demo_build.MAX_JOBS, help="cores the tools may use"
+    )
+    bd_p.add_argument(
+        "--videos-repo",
+        type=Path,
+        default=None,
+        help="tinytapeout-vga-videos checkout (default: $TT_VIDEOS_REPO)",
+    )
+    bd_p.add_argument(
+        "--cache", type=Path, default=REPO / "work" / "sources", help="default: <repo>/work/sources"
+    )
+    bd_p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="default: <repo>/build/demo/<board>-<toolchain>/<shuttle>/<macro>",
+    )
+    bd_p.set_defaults(func=_cmd_build_demo)
 
     verdict_p = sub.add_parser(
         "verdict",
@@ -284,6 +325,62 @@ def _cmd_build_compare(args: argparse.Namespace) -> int:
     for name, d in sorted(result.timing.items()):
         print(f"{name}: {build.describe(d)}, {'met' if d.met else 'NOT MET'}", file=sys.stderr)
     print(f"sources read as {result.language}", file=sys.stderr)
+    for item in result.limitations:
+        print(f"limitation: {item}", file=sys.stderr)
+    print(result.bitstream)
+    return 0
+
+
+def _cmd_build_demo(args: argparse.Namespace) -> int:
+    where = f"tt-harness build-demo: {args.project}"
+    if not args.demo.is_file():
+        print(f"{where}: demo.json: no file {args.demo}", file=sys.stderr)
+        return 1
+    step = "manifest"
+    try:
+        projects = manifest.load(args.videos_repo or manifest.default_videos_repo())
+        project = manifest.get(projects, args.project)
+        step = "fetch"
+        sources = _fetch(project, args)
+        out_dir = args.out_dir or (
+            REPO
+            / "build"
+            / "demo"
+            / f"{args.board}-{args.toolchain}"
+            / project.shuttle
+            / project.macro
+        )
+        step = "build"
+        result = demo_build.build(
+            args.project,
+            args.demo,
+            args.board,
+            args.toolchain,
+            out_dir,
+            jobs=args.jobs,
+            sources=sources,
+        )
+    except DemoError as e:
+        print(f"{where}: demo.json: {'; '.join(e.errors)}", file=sys.stderr)
+        return 1
+    except build.TimingError as e:
+        print(f"{where}: timing: {e}", file=sys.stderr)
+        return 1
+    except (
+        KeyError,
+        ValueError,
+        FileNotFoundError,
+        fetch.FetchError,
+        build.BuildError,
+    ) as e:
+        text = e.args[0] if isinstance(e, KeyError) else e
+        print(f"{where}: {step}: {text}", file=sys.stderr)
+        return 1
+    print(f"project clock: {float(result.achieved_clock_hz):.3f} Hz", file=sys.stderr)
+    for name, d in sorted(result.timing.items()):
+        print(f"{name}: {build.describe(d)}, {'met' if d.met else 'NOT MET'}", file=sys.stderr)
+    print(f"feedback: {result.feedback_source}", file=sys.stderr)
+    print(f"resources: {result.resources}", file=sys.stderr)
     for item in result.limitations:
         print(f"limitation: {item}", file=sys.stderr)
     print(result.bitstream)
