@@ -394,10 +394,10 @@ def test_registers_read_back() -> None:
         yield from write("atspeed_clocks", 40)
         yield from write("atspeed_control", 1)  # start
         for _ in range(100):
-            if (yield from read("atspeed_status")) == 0b10:  # done, not busy
+            if (yield from read("atspeed_status")) & 0b11 == 0b10:  # done, not busy
                 break
             yield from _wait(10)
-        assert (yield from read("atspeed_status")) == 0b10
+        assert (yield from read("atspeed_status")) == 0b110  # done and armed (it began)
         assert (yield from read("atspeed_crc")) == zlib.crc32(bytes([CONSTANT]) * 40)
         yield from write("atspeed_control", 2)  # abort clears done
         assert (yield from read("atspeed_status")) == 0

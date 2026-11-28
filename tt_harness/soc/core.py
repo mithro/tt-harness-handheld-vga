@@ -305,6 +305,7 @@ class HarnessCore(Module):
             s.clock_enable,
             c.start,
             c.abort,
+            c.hold,
             c.clocks,
             *self.settings.values(),
             self.fb.rd_addr,
