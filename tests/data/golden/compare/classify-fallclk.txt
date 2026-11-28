@@ -1,0 +1,2 @@
+project/lq_reg/Q: Classified(kind='unclassified', reason='a LDCE, not a flip-flop, drives it', from_pclk=True, gate_of=1, assumption='it was timed as a clock with edges on either pclk edge, which is an assumption')
+project/nq_reg/Q: Classified(kind='derived', reason='a flip-flop on the falling edge of pclk drives it', from_pclk=True, gate_of=1, assumption=None)

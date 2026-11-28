@@ -1,0 +1,4 @@
+tt-harness clock root: project/lq_reg/Q
+tt-harness clock contributor: project/lq_reg/Q LDCE pclk falling direct no-async
+tt-harness clock root: project/nq_reg/Q
+tt-harness clock contributor: project/nq_reg/Q FDRE pclk falling direct no-async
