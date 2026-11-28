@@ -68,10 +68,10 @@ enum jsmnerr {
  */
 /* tt-harness: 8-byte token (third_party/README.md). */
 typedef struct jsmntok {
-  int start : 20;
+  signed int start : 20;
   unsigned int type : 4;
-  int end : 20;
-  int size : 12;
+  signed int end : 20;
+  signed int size : 12;
 } jsmntok_t;
 
 /**
