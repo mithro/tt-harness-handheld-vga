@@ -85,25 +85,38 @@ uv run tt-harness build-demo tt07/tt_um_tinytapeout_dvd_screensaver \
 [`tt_harness/demo_build.py`](../tt_harness/demo_build.py) builds
 [`HarnessSoC`](../tt_harness/soc/core.py) with one project for the Arty A7-35T
 ([`tt_harness/boards/arty_demo.py`](../tt_harness/boards/arty_demo.py)), with the firmware and
-`demo.json` in its ROM, in either flow. The output is under
+`demo.json` in its ROM, in either flow: [LiteX](https://github.com/enjoy-digital/litex)
+writes the Verilog, then
+[Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) or
+openXC7 ([Yosys](https://github.com/YosysHQ/yosys) and
+[nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx)) builds it. The output is under
 `build/demo/<board>-<toolchain>/<shuttle>/<macro>/`; the bitstream `arty_demo.bit` is written
 only when every gate below passes.
 
-| Clock | Source | Frequency |
-|---|---|---|
-| `osc` | `clk100`, BUFG | 100 MHz |
-| `sys` | a flip-flop dividing `osc`, BUFG | 50 MHz |
-| `project` | the slot's MMCME2_ADV, BUFGCE | `clock_hz`, within 0.1% |
+| Clock | Source | Buffer | Frequency |
+|---|---|---|---|
+| `osc` | `clk100` | BUFG | 100 MHz |
+| `sys` | a flip-flop dividing `osc` | BUFG | 50 MHz |
+| `project` | the slot's MMCME2_ADV | BUFGCE | `clock_hz`, within 0.1% |
 
-| Gate | Vivado | openXC7 |
-|---|---|---|
-| clocks constrained | `create_clock`, `create_generated_clock`; `check_timing` | `ctx.addClock` per clock buffer (pre-pack script); any other clock net fails |
-| timing per clock | setup and hold slack | nextpnr-xilinx Fmax; no hold analysis |
-| crossings | every endpoint per clock pair, from marked to marked registers | [Yosys](https://github.com/YosysHQ/yosys) netlist walk |
-| crossing delay | `set_max_delay -datapath_only` | worst delay per clock pair |
-| project inputs | [`input_gate`](../tt_harness/input_gate.py) on the routed design | `input_gate` on the Yosys netlist |
-| part limits | routed utilisation | Yosys cells; nextpnr-xilinx placed bels |
-| MMCM feedback | decoded bitstream | decoded bitstream |
+| Gate | Vivado reads | Vivado requires | openXC7 reads | openXC7 requires |
+|---|---|---|---|---|
+| clocks constrained | `check_timing` | no item reported | the pre-pack script's clocks | a `ctx.addClock` per clock buffer |
+| setup timing | setup slack per clock | slack of 0 or more | nextpnr-xilinx Fmax per clock | Fmax at or above the clock |
+| hold timing | hold slack per clock | slack of 0 or more | nothing | nothing |
+| crossings | every endpoint per clock pair | marked source to marked destination | the Yosys netlist | marked source to marked destination |
+| crossing delay | `set_max_delay -datapath_only` | met | worst `Max delay` per clock pair | at most the budget |
+| project inputs | the routed design | [`input_gate`](../tt_harness/input_gate.py) passes | the Yosys netlist | `input_gate` passes |
+| part limits | routed utilisation | within `PART_LIMITS` | Yosys cells and placed bels | within `PART_LIMITS` |
+| MMCM feedback | the decoded bitstream | CLKFBIN from CLKFBOUT | the decoded bitstream | CLKFBIN from CLKFBOUT |
+| MMCM dividers | the routed MMCM's properties | the setting | the decoded bitstream | nextpnr-xilinx's encoding of the setting |
+
+Vivado reads the routed MMCM's `COMPENSATION` back as `INTERNAL` for the direct feedback
+loop, while the decoded bitstream of either flow has `COMP.Z_ZHOLD`; the decoded CLKFBIN
+source is the gate, and the read-back is kept in `arty_demo.build.json` (`mmcm_readback`).
+Vivado's bitstream is not held to nextpnr-xilinx's divider encoding: the two encode an
+odd-integer fractional divider differently
+([`docs/results/2026-11-spike-b-project-clock.md`](results/2026-11-spike-b-project-clock.md)).
 
 The crossing rules are in [`docs/cdc-constraints.md`](cdc-constraints.md). No false path and
 no clock group is set in either flow; the constraints LiteX writes are deleted.
