@@ -35,6 +35,7 @@ import binascii
 import gzip
 import hashlib
 import json
+import os
 import queue
 import re
 import secrets
@@ -113,11 +114,21 @@ class Stream(Protocol):
     def kill(self) -> None: ...
 
 
+class Duplex(Protocol):
+    """A remote command left running whose standard input and output carry raw bytes."""
+
+    def write(self, data: bytes) -> None: ...
+    # Some bytes, or b"" when `timeout_s` passed with none; EOFError once the output ended.
+    def read(self, timeout_s: float) -> bytes: ...
+    def close(self) -> None: ...
+
+
 class Runner(Protocol):
     """Runs commands, given as lists of words, on the board host."""
 
     def run(self, argv: Sequence[str], *, input: bytes | None = None, timeout: float) -> Result: ...
     def start(self, argv: Sequence[str]) -> Stream: ...
+    def duplex(self, argv: Sequence[str]) -> Duplex: ...
 
 
 def check_board(board: Board) -> None:
@@ -225,6 +236,75 @@ class _SshStream:
             self._proc.stdout.close()
 
 
+class _SshDuplex:
+    """`Duplex` over OpenSSH: stdin and stdout are pipes of raw bytes; stderr is kept apart
+    (an OpenSSH warning must not land among the bytes) and reported when the output ends."""
+
+    def __init__(self, cmd: list[str]) -> None:
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        self._chunks: queue.Queue[bytes | None] = queue.Queue()
+        self._stderr: list[bytes] = []
+        self._ended = False
+        self._threads = [
+            threading.Thread(target=self._pump, daemon=True),
+            threading.Thread(target=self._drain, daemon=True),
+        ]
+        for t in self._threads:
+            t.start()
+
+    def _pump(self) -> None:
+        fd = self._proc.stdout.fileno()
+        while chunk := os.read(fd, 65536):
+            self._chunks.put(chunk)
+        self._chunks.put(None)
+
+    def _drain(self) -> None:
+        for raw in self._proc.stderr:
+            self._stderr.append(raw)
+
+    def write(self, data: bytes) -> None:
+        try:
+            self._proc.stdin.write(data)
+            self._proc.stdin.flush()
+        except (BrokenPipeError, ValueError) as e:
+            raise EOFError(f"the remote command has ended: {self._said()}") from e
+
+    def read(self, timeout_s: float) -> bytes:
+        if self._ended:
+            raise EOFError(f"the remote command has ended: {self._said()}")
+        try:
+            chunk = self._chunks.get(timeout=max(0.0, timeout_s))
+        except queue.Empty:
+            return b""
+        if chunk is None:
+            self._ended = True
+            raise EOFError(f"the remote command has ended: {self._said()}")
+        return chunk
+
+    def _said(self) -> str:
+        return " ".join(_text(b"".join(self._stderr)).split())[-300:]
+
+    def close(self) -> None:
+        if self._proc.stdin and not self._proc.stdin.closed:
+            try:
+                self._proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        try:
+            self._proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self._proc.terminate()
+            try:
+                self._proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+        for t in self._threads:
+            t.join(10)
+
+
 class SshRunner:
     """Runs each command with `ssh`, non-interactively."""
 
@@ -290,6 +370,9 @@ class SshRunner:
 
     def start(self, argv: Sequence[str]) -> _SshStream:
         return _SshStream(self.command(argv))
+
+    def duplex(self, argv: Sequence[str]) -> _SshDuplex:
+        return _SshDuplex(self.command(argv))
 
 
 # who is using the board ---------------------------------------------------------------

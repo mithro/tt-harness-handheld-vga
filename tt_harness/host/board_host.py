@@ -7,6 +7,8 @@ anything else on the output (a login banner, a warning) is ignored there.
 
     probe UART              facts about who is using the host, as one JSON line
     receive ...             read the UART into a file until a whole frame has arrived
+    console ...             relay the UART: standard input to it, what it sends to standard
+                            output, raw, after a `listening` line
     send FILE               print FILE gzipped and base64-encoded between two marker lines
 
 `probe` only reports; whether the board counts as busy is decided by the runner.
@@ -22,6 +24,7 @@ import hashlib
 import json
 import os
 import pwd
+import select
 import struct
 import sys
 import time
@@ -280,6 +283,52 @@ def _cmd_receive(args: argparse.Namespace) -> int:
     return 0 if info["complete"] else EXIT_INCOMPLETE
 
 
+# console ------------------------------------------------------------------------------
+
+
+def relay(port, in_fd: int, out, alive, poll_s: float) -> None:
+    """Copy bytes both ways until standard input ends or `alive()` turns false.
+
+    `port` is the UART (pyserial's `Serial`, or anything with `fileno`, `in_waiting`, `read`
+    and `write`); `in_fd` is what the runner sends (standard input); `out(data)` takes what
+    the UART sent (standard output, flushed). Nothing is changed or framed on the way.
+    """
+    while alive():
+        ready, _, _ = select.select([in_fd, port.fileno()], [], [], poll_s)
+        if port.fileno() in ready:
+            data = port.read(max(1, port.in_waiting))
+            if data:
+                out(data)
+        if in_fd in ready:
+            data = os.read(in_fd, 4096)
+            if not data:
+                return  # the runner closed its end
+            port.write(data)
+
+
+def _cmd_console(args: argparse.Namespace) -> int:
+    import serial  # pyserial, present on the board host
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    port = serial.Serial(args.uart, args.baud, timeout=0)
+    try:
+        time.sleep(0.2)
+        stale = port.in_waiting
+        port.reset_input_buffer()
+        say("listening", {"uart": args.uart, "baud": port.baudrate, "stale_bytes": stale})
+        stdout = sys.stdout.buffer
+
+        def out(data: bytes) -> None:
+            stdout.write(data)
+            stdout.flush()
+
+        # The runner removes this script's directory when it is done or gives up; stop then.
+        relay(port, sys.stdin.fileno(), out, lambda: os.path.isdir(here), 0.5)
+    finally:
+        port.close()
+    return 0
+
+
 # send ---------------------------------------------------------------------------------
 
 
@@ -316,6 +365,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--idle-timeout", type=float, required=True)
     r.add_argument("--out", required=True)
     r.set_defaults(func=_cmd_receive)
+    c = sub.add_parser("console")
+    c.add_argument("--uart", required=True)
+    c.add_argument("--baud", type=int, required=True)
+    c.set_defaults(func=_cmd_console)
     s = sub.add_parser("send")
     s.add_argument("file")
     s.set_defaults(func=_cmd_send)

@@ -70,6 +70,7 @@ The `tt-harness` command (`uv run tt-harness --help`) has these sub-commands:
 | `build-demo` | a design and its `demo.json` | the path of its gated demo bitstream |
 | `verdict` | a design and a UART recording | the verdict, as JSON |
 | `run-compare` | a design and a board | the verdict of a board run, as JSON |
+| `run-demo` | a design, its `demo.json` and a board | the at-speed and framebuffer verdicts of a demo run, as JSON |
 | `pool-sim` | the first test pool | a verdict per design, from simulation |
 
 One build, with the open flow, after installing the tools:
@@ -103,8 +104,10 @@ The sub-commands that also take them as options:
 | `--videos-repo` | `TT_VIDEOS_REPO` | `build-demo` |
 | `--videos-repo` | `TT_VIDEOS_REPO` | `verdict` |
 | `--videos-repo` | `TT_VIDEOS_REPO` | `run-compare` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `run-demo` |
 | `--reference-dir` | `TT_REFERENCE_DIR` | `verdict` |
 | `--reference-dir` | `TT_REFERENCE_DIR` | `run-compare` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `run-demo` |
 
 `pool-sim` reads the two variables only.
 

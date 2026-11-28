@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import sys
@@ -24,7 +25,7 @@ from tt_harness import (
 from tt_harness.compare.recorder import frame_length
 from tt_harness.core.stimulus import RESET_CLOCKS
 from tt_harness.demo.validate import DemoError
-from tt_harness.host import frame
+from tt_harness.host import demo_console, frame
 from tt_harness.host import run as hw
 from tt_harness.tools import REPO
 
@@ -234,6 +235,68 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: $TT_REFERENCE_DIR)",
     )
     rc_p.set_defaults(func=_cmd_run_compare)
+
+    rd_p = sub.add_parser(
+        "run-demo",
+        help="build the demo bitstream, run it on a real board, check it at speed; print JSON",
+        description=(
+            "Build the demo bitstream, load it on a board through its host over SSH, and over "
+            "its console: read the boot report, the seven-segment and slot state and the VGA "
+            "mode, run the at-speed check over the reference's span and read the framebuffer "
+            "back. Print the result as JSON. Exit 0 when both verdicts are exact, 1 for a "
+            "mismatch or nondeterministic, 2 for inconclusive, a harness error display "
+            "(sevenseg_error) or any error."
+        ),
+    )
+    rd_p.add_argument("project", metavar="SHUTTLE/MACRO")
+    rd_p.add_argument(
+        "--demo", required=True, type=Path, help="demo.json with one entry, for this project"
+    )
+    rd_p.add_argument("--host", required=True, help="the board host (SSH)")
+    rd_p.add_argument("--port", type=_positive_int, required=True, help="its SSH port")
+    rd_p.add_argument("--uart", required=True, help="the board's /dev/serial/by-id/... path")
+    rd_p.add_argument("--user", default="pi", help="SSH user (default: pi)")
+    rd_p.add_argument("--board", default="arty", choices=sorted(demo_build.BOARDS))
+    rd_p.add_argument("--toolchain", default="vivado", choices=demo_build.TOOLCHAINS)
+    rd_p.add_argument(
+        "--jobs", type=_positive_int, default=demo_build.MAX_JOBS, help="cores the tools may use"
+    )
+    rd_p.add_argument(
+        "--known-hosts",
+        type=Path,
+        default=None,
+        help="accept only host keys in this file (default: as the user's ssh configuration)",
+    )
+    rd_p.add_argument(
+        "--build-dir",
+        type=Path,
+        default=None,
+        help="default: <repo>/build/demo/<board>-<toolchain>/<shuttle>/<macro>",
+    )
+    rd_p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="the console log and the PNGs (default: <repo>/work/demo-runs/<shuttle>/<macro>/"
+        "<toolchain>)",
+    )
+    rd_p.add_argument(
+        "--videos-repo",
+        type=Path,
+        default=None,
+        help="tinytapeout-vga-videos checkout (default: $TT_VIDEOS_REPO)",
+    )
+    rd_p.add_argument(
+        "--cache", type=Path, default=REPO / "work" / "sources", help="default: <repo>/work/sources"
+    )
+    rd_p.add_argument(
+        "--reference-dir",
+        type=Path,
+        default=None,
+        help="shared reference files, <shuttle>/<macro>/ideal/reference.json, schema 3 "
+        "(default: $TT_REFERENCE_DIR)",
+    )
+    rd_p.set_defaults(func=_cmd_run_demo)
     pool.add_parser(sub)
     return parser
 
@@ -625,6 +688,127 @@ def _cmd_run_compare(args: argparse.Namespace) -> int:
     )
     print(json.dumps(doc))
     return _VERDICT_EXIT[doc["verdict"]]
+
+
+def _cmd_run_demo(args: argparse.Namespace) -> int:
+    where = f"tt-harness run-demo: {args.project}"
+    if not args.demo.is_file():
+        print(f"{where}: demo.json: no file {args.demo}", file=sys.stderr)
+        return 2
+    step = "board"
+    try:
+        board = hw.Board(host=args.host, port=args.port, uart=args.uart, user=args.user)
+        hw.check_board(board)
+        step = "reference"
+        ref = verdict.load_reference(
+            args.reference_dir or verdict.default_reference_dir(), args.project
+        )
+        step = "manifest"
+        projects = manifest.load(args.videos_repo or manifest.default_videos_repo())
+        project = manifest.get(projects, args.project)
+        verdict.check_matches(ref, project, RESET_CLOCKS)
+        step = "fetch"
+        sources = _fetch(project, args)
+        step = "build"
+        build_dir = args.build_dir or (
+            REPO
+            / "build"
+            / "demo"
+            / f"{args.board}-{args.toolchain}"
+            / project.shuttle
+            / project.macro
+        )
+        built = demo_build.build(
+            project.id,
+            args.demo,
+            args.board,
+            args.toolchain,
+            build_dir,
+            jobs=args.jobs,
+            sources=sources,
+        )
+        step = "run"
+        out_dir = args.out_dir or (
+            REPO / "work" / "demo-runs" / project.shuttle / project.macro / args.toolchain
+        )
+        runner = hw.SshRunner(board, known_hosts=args.known_hosts)
+        result = demo_console.run_demo(built, board, ref, out_dir=out_dir, runner=runner)
+    except DemoError as e:
+        print(f"{where}: demo.json: {'; '.join(e.errors)}", file=sys.stderr)
+        return 2
+    except hw.BoardBusy as e:
+        print(f"{where}: board busy:", file=sys.stderr)
+        for reason in e.reasons:
+            print(f"  {reason}", file=sys.stderr)
+        return 2
+    except (
+        KeyError,
+        OSError,
+        ValueError,
+        fetch.FetchError,
+        prescreen.PrescreenError,
+        build.BuildError,
+        build.TimingError,
+        hw.RunError,
+        demo_console.ConsoleError,
+    ) as e:
+        message = e.args[0] if isinstance(e, KeyError) and e.args else str(e)
+        print(f"{where}: {step}: {' '.join(str(message).split())}", file=sys.stderr)
+        return 2
+    doc = demo_doc(result)
+    error = result.sevenseg.error
+    if error:
+        print(
+            f"{where}: SEVENSEG ERROR {demo_console.describe_error_pattern(error)}: the "
+            "harness's error display is lit; the firmware refused demo.json and the project "
+            "is held off",
+            file=sys.stderr,
+        )
+        for message in result.boot.errors:
+            print(f"  {message}", file=sys.stderr)
+    for name, v in (
+        ("at-speed", result.atspeed),
+        ("framebuffer", result.framebuffer_match.verdict),
+    ):
+        print(f"{where}: {name}: {v.kind}{': ' + v.detail if v.detail else ''}", file=sys.stderr)
+    print(json.dumps(doc))
+    code = max(
+        _VERDICT_EXIT[result.atspeed.kind], _VERDICT_EXIT[result.framebuffer_match.verdict.kind]
+    )
+    return 2 if error else code
+
+
+def demo_doc(result: demo_console.DemoRunResult) -> dict:
+    """A `DemoRunResult` as the JSON `run-demo` prints."""
+    match = result.framebuffer_match
+    return {
+        "id": result.project,
+        "atspeed": {
+            "verdict": result.atspeed.kind,
+            "detail": result.atspeed.detail,
+            "clocks": result.atspeed_clocks,
+            "crc": None if result.atspeed_crc is None else f"0x{result.atspeed_crc:08x}",
+            "reference_crc": f"0x{result.reference_crc:08x}",
+        },
+        "framebuffer": {
+            "verdict": match.verdict.kind,
+            "detail": match.verdict.detail,
+            "png": None if result.framebuffer is None else str(result.framebuffer),
+            "frame": match.frame,
+            "differing_pixels": match.differing_pixels,
+            "compared_pixels": match.compared_pixels,
+            "reference_frames": match.reference_frames,
+            "capture": None if match.capture is None else dataclasses.asdict(match.capture),
+        },
+        "boot": {**dataclasses.asdict(result.boot), "ok": result.boot.ok},
+        "sevenseg": {
+            "duty": dict(zip(demo_console.SEGMENTS, result.sevenseg.duty, strict=True)),
+            "error": result.sevenseg.error,
+        },
+        "state": dataclasses.asdict(result.state),
+        "mode": None if result.mode is None else dataclasses.asdict(result.mode),
+        "console_log": str(result.console_log),
+    }
 
 
 def _uart_errors(receiver: dict) -> dict | None:
