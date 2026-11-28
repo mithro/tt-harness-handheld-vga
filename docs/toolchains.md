@@ -113,7 +113,8 @@ only when every gate below passes.
 
 Vivado reads the routed MMCM's `COMPENSATION` back as `INTERNAL` for the direct feedback
 loop, while the decoded bitstream of either flow has `COMP.Z_ZHOLD`; the decoded CLKFBIN
-source is the gate, and the read-back is kept in `arty_demo.build.json` (`mmcm_readback`).
+source is the gate, and a running Vivado build keeps the read-back in
+`arty_demo.build.json` (`mmcm_readback`, absent from other builds).
 Vivado's bitstream is not held to nextpnr-xilinx's divider encoding: the two encode an
 odd-integer fractional divider differently
 ([`docs/results/2026-11-spike-b-project-clock.md`](results/2026-11-spike-b-project-clock.md)).

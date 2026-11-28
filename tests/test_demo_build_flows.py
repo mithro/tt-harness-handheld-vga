@@ -5,6 +5,7 @@ decide is tested on real report fragments in `tests/test_demo_build.py`."""
 
 from __future__ import annotations
 
+import json
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,9 +142,10 @@ def test_the_vivado_flow_calls_every_gate(tmp_path: Path, monkeypatch, achieved)
     ]
 
 
+@pytest.mark.parametrize("readback", [None, {"COMPENSATION": "INTERNAL"}])
 @pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
 def test_the_build_releases_the_bitstream_only_through_its_gate(
-    tmp_path: Path, monkeypatch, toolchain: str
+    tmp_path: Path, monkeypatch, toolchain: str, readback: dict[str, str] | None
 ) -> None:
     # build(): after the flow, the bitstream gate (release_bitstream) in both flows.
     calls = Calls(monkeypatch)
@@ -164,7 +166,7 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     )
     monkeypatch.setattr(demo_build.arty_demo, "generate", lambda *a: gen)
     monkeypatch.setattr(demo_build.core, "achieved_clock", lambda slot: (0, 1))
-    found = demo_build.FlowResult({}, {}, (), {})
+    found = demo_build.FlowResult({}, {}, (), {}, readback)
     monkeypatch.setitem(demo_build._FLOWS, toolchain, lambda job: found)
 
     def release(unchecked, out_dir, log, want):
@@ -193,3 +195,7 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     assert result.feedback_source == demo_build.NO_MMCM
     assert demo_build.LIMIT_STOPPED_CLOCK in result.limitations
     assert demo_build.LIMIT_STOPPED_BUDGET in result.limitations
+    # The record has `mmcm_readback` only when the flow read one back (a running Vivado build).
+    record = json.loads(demo_build.record_path(result.bitstream.parent).read_text())
+    assert record.get("mmcm_readback") == readback
+    assert ("mmcm_readback" in record) == (readback is not None)

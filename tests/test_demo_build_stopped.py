@@ -57,7 +57,7 @@ def test_the_stopped_vivado_build_passes_its_gates(tmp_path: Path) -> None:
     found = _verify(_vivado_out(tmp_path))
     assert set(found.timing) == {"sys", "sys->osc"}
     assert found.crossings == {}
-    assert found.mmcm_readback == {}
+    assert found.mmcm_readback is None
     drivers = dict(found.input_drivers)
     assert drivers["rst_n"] == "FDCE" and drivers["ena"] == "FDSE"
     assert "21 endpoint(s) on the stopped project clock, untimed" in LOG.read_text()

@@ -73,7 +73,13 @@ MMCM in use.
 Files under `out_dir`: `build.log` (every tool's output and the gates' findings), `litex/`
 (the generated SoC: `gateware/arty_demo.v`, the memory init files, `software/` with the
 firmware), `pins.xdc`, the scripts and reports of the flow, and on success `arty_demo.bit`
-and its record `arty_demo.build.json`.
+and its record `arty_demo.build.json`: the project and its commit, the SHA-256 of
+`demo.json`, the firmware and the bitstream, the board, toolchain and part, `clock_hz` and
+the achieved clock (a fraction), `mmcm` (the setting; null with the clock stopped),
+`timing`, `crossings`, `feedback_source`, `input_drivers`, `resources`, `limitations`,
+`source_rewrites` and the tt-harness version. A running Vivado build adds `mmcm_readback`:
+the routed MMCM's `COMPENSATION`, `DIVCLK_DIVIDE`, `CLKFBOUT_MULT_F`, `CLKOUT0_DIVIDE_F` and
+`CLKIN1_PERIOD` as Vivado reads them back; it is absent from every other build.
 """
 
 from __future__ import annotations
@@ -204,9 +210,8 @@ class DemoBuildResult:
 
 def check_clock(clock_hz: int, achieved: Fraction, log: Path) -> None:
     """`ProjectClockError` unless `achieved` is within 0.1% of `clock_hz`; for `clock_hz` 0
-    (stopped) unless `achieved` is 0 too, the 0.1% check not applying."""
-    if clock_hz < 0:
-        raise ProjectClockError(f"clock_hz {clock_hz} is negative", log)
+    (stopped) unless `achieved` is 0 too, the 0.1% check not applying. A negative `clock_hz`
+    never gets here: `demo.json`'s validator refuses it (`tt_harness.demo.validate`)."""
     if clock_hz == 0:
         if achieved != 0:
             raise ProjectClockError(
@@ -713,9 +718,10 @@ class FlowResult:
     crossings: dict[str, int]
     input_drivers: tuple[tuple[str, str], ...]
     resources: dict[str, float]
-    # Vivado: the routed MMCM's properties read back (COMPENSATION reads INTERNAL for the
-    # direct feedback loop; the gate is the decoded CLKFBIN source, `gate_bitstream_clock`).
-    mmcm_readback: dict[str, str] = field(default_factory=dict)
+    # A running Vivado build only (None otherwise): the routed MMCM's properties read back
+    # (COMPENSATION reads INTERNAL for the direct feedback loop; the gate is the decoded
+    # CLKFBIN source, `gate_bitstream_clock`).
+    mmcm_readback: dict[str, str] | None = None
 
 
 @dataclass
@@ -1147,7 +1153,7 @@ def vivado_verify(out: Path, text: str, top_v: str, achieved: Fraction, log: Pat
         raise BuildError("Vivado wrote no utilization report", log)
     resources = vivado_resources(util.read_text())
     check_part(vivado_part_use(resources), "Vivado (routed)", log)
-    readback = vivado_mmcm_props(facts) if achieved else {}
+    readback = vivado_mmcm_props(facts) if achieved else None
     return FlowResult(timing, counts, inputs, resources, readback)
 
 
@@ -1207,7 +1213,6 @@ def build(
     if project.id != project_id:
         raise ValueError(f"sources are for {project.id}, not {project_id}")
     entry = core.demo_entry(text, project.shuttle)  # DemoError: before anything is built
-    check_clock(entry.clock_hz, Fraction(entry.clock_hz), log)
     try:
         screen = prescreen.check(sources, out_dir / "prescreen")
     except prescreen.PrescreenError as e:
@@ -1300,9 +1305,6 @@ def build(
             if setting is None
             else {"divclk": setting.divclk, "mult": setting.mult, "div": setting.div}
         ),
-        # Vivado: the routed MMCM's properties as it reads them back (COMPENSATION INTERNAL
-        # for the direct feedback loop; the decoded CLKFBIN source is the gate).
-        "mmcm_readback": found.mmcm_readback,
         "timing": {k: asdict(d) for k, d in sorted(timing.items())},
         "crossings": crossings,
         "feedback_source": feedback,
@@ -1314,6 +1316,8 @@ def build(
         "bitstream_sha256": _sha256(bitstream),
         "tt_harness_version": __version__,
     }
+    if found.mmcm_readback is not None:
+        record["mmcm_readback"] = found.mmcm_readback
     path = record_path(out_dir)
     partial = path.with_name(path.name + ".partial")
     partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")

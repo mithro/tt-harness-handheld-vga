@@ -111,7 +111,13 @@ def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
 
     # Vivado: every endpoint between the clocks, and the paths from unmarked registers.
     facts = _text("vivado-facts.log") + "\n" + _text("vivado-check-timing.rpt")
-    _vivado_verify(_vivado_out(tmp_path / "good"))
+    assert _vivado_verify(_vivado_out(tmp_path / "good")).mmcm_readback == {
+        "COMPENSATION": "INTERNAL",
+        "DIVCLK_DIVIDE": "1",
+        "CLKFBOUT_MULT_F": "9.000",
+        "CLKOUT0_DIVIDE_F": "35.750",
+        "CLKIN1_PERIOD": "10.000",
+    }
     # (sys -> osc is the synchronous divider pair, not a crossing.)
     line = next(
         ln for ln in facts.splitlines() if ln.startswith("tt-harness cross: sys -> project ")
