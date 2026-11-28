@@ -536,6 +536,7 @@ def test_cli_run_demo_prints_the_verdicts(tmp_path: Path, monkeypatch, capsys) -
     assert doc["sevenseg"]["error"] == 0
     assert doc["mode"]["name"] == "640x480@60"
     assert "SEVENSEG" not in err
+    assert f"run-demo: {ID}: built " in err
 
 
 def test_cli_run_demo_shows_sevenseg_error_loudly(tmp_path: Path, monkeypatch, capsys) -> None:

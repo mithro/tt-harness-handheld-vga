@@ -73,13 +73,22 @@ MMCM in use.
 Files under `out_dir`: `build.log` (every tool's output and the gates' findings), `litex/`
 (the generated SoC: `gateware/arty_demo.v`, the memory init files, `software/` with the
 firmware), `pins.xdc`, the scripts and reports of the flow, and on success `arty_demo.bit`
-and its record `arty_demo.build.json`: the project and its commit, the SHA-256 of
-`demo.json`, the firmware and the bitstream, the board, toolchain and part, `clock_hz` and
-the achieved clock (a fraction), `mmcm` (the setting; null with the clock stopped),
-`timing`, `crossings`, `feedback_source`, `input_drivers`, `resources`, `limitations`,
-`source_rewrites`, `prescreen_flagged`, `atspeed_clocks` and the tt-harness version. A running Vivado build adds `mmcm_readback`:
+and its record `arty_demo.build.json`: the identity (`build_identity`: the project, its
+commit and sources, the SHA-256 of `demo.json`, the board, toolchain and part,
+`atspeed_clocks`, the harness, tool and package versions), the SHA-256 of the firmware and
+the bitstream, `clock_hz` and the achieved clock (a fraction), `mmcm` (the setting; null
+with the clock stopped), `timing`, `crossings`, `feedback_source`, `input_drivers`,
+`resources`, `limitations`, `source_rewrites`, `language` and `prescreen_flagged`. A
+running Vivado build adds `mmcm_readback`:
 the routed MMCM's `COMPENSATION`, `DIVCLK_DIVIDE`, `CLKFBOUT_MULT_F`, `CLKOUT0_DIVIDE_F` and
 `CLKIN1_PERIOD` as Vivado reads them back; it is absent from every other build.
+
+Reuse. The record starts with the build's identity (`build_identity`): everything that
+decides the bitstream. `build` called again with an identity equal to the recorded one, and
+a bitstream that still hashes to the recorded `bitstream_sha256`, builds nothing and returns
+the recorded result (`DemoBuildResult.reused`); any difference, a missing or unreadable
+record, or a changed bitstream is a full build. There is no switch: the identity alone
+decides.
 """
 
 from __future__ import annotations
@@ -88,12 +97,15 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
+from importlib import metadata
 from pathlib import Path
 
 from tt_harness import __version__, input_gate, mmcm_fasm, pool, prescreen, tools, verilate
+from tt_harness import build as compare_build
 from tt_harness import clock_build as cb
 from tt_harness.boards import arty_demo
 from tt_harness.build import (
@@ -132,7 +144,7 @@ from tt_harness.demo_netlist import (
 from tt_harness.demo_scripts import PREPACK, vivado_constraints, vivado_facts
 from tt_harness.fetch import Sources
 from tt_harness.manifest import Project
-from tt_harness.soc import core
+from tt_harness.soc import core, firmware
 
 BOARDS = {arty_demo.NAME: arty_demo}
 TOOLCHAINS = ("openxc7", "vivado")
@@ -208,6 +220,9 @@ class DemoBuildResult:
     limitations: Limitations = ()
     language: str = VERILOG
     source_rewrites: tuple[tuple[str, int], ...] = ()
+    # True when `build` found this build already made with the same identity and built
+    # nothing (`reusable`); every other field is then the record's.
+    reused: bool = False
 
 
 # Pure checks (tested on saved report fragments) -------------------------------------------------
@@ -1179,6 +1194,139 @@ def record_path(out_dir: Path) -> Path:
     return Path(out_dir) / f"{arty_demo.TOP}.build.json"
 
 
+# Identity and reuse ---------------------------------------------------------------------------
+
+# The harness files a demo bitstream is made from: every file of the `tt_harness` package but
+# those under `RUN_SIDE`, the host side of a run (console, read-back, board host), which no
+# generated file comes from. A fix there must not cost a rebuild of every demo bitstream.
+RUN_SIDE = ("host",)
+# The gateware and firmware libraries the SoC is generated from, besides `GATEWARE_PACKAGES`:
+# the VexRiscv Verilog and the firmware's C libraries (`pythondata-*`).
+PYTHONDATA_PREFIX = "pythondata-"
+
+
+def tree_sha256(root: Path, skip: tuple[str, ...] = ()) -> str:
+    """SHA-256 over every file under `root` (Python caches and the top-level directories in
+    `skip` left out), as `tt_harness.build.flow_sha256` hashes the package: for each, in the
+    order of its path relative to `root`, the path, a NUL, its length in decimal, a NUL and
+    its bytes."""
+    digest = hashlib.sha256()
+    files = sorted(
+        (p.relative_to(root).as_posix(), p)
+        for p in Path(root).rglob("*")
+        if p.is_file()
+        and "__pycache__" not in p.relative_to(root).parts
+        and p.relative_to(root).parts[0] not in skip
+    )
+    for rel, path in files:
+        data = path.read_bytes()
+        digest.update(f"{rel}\0{len(data)}\0".encode() + data)
+    return digest.hexdigest()
+
+
+def riscv_gcc_version() -> str:
+    """The first line of `--version` of the RISC-V GCC the firmware is built with."""
+    gcc = firmware.RISCV_GCC / f"{firmware.GCC_TRIPLE}-gcc"
+    done = subprocess.run(
+        [str(gcc), "--version"], capture_output=True, text=True, timeout=60, check=False
+    )
+    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    if done.returncode != 0 or not lines:
+        said = " ".join((done.stdout + done.stderr).split())[-300:]
+        raise RuntimeError(f"{gcc} --version: exit {done.returncode}: {said}")
+    return lines[0]
+
+
+def python_packages() -> dict[str, str]:
+    """`tt_harness.build.python_packages` and every installed `pythondata-*` package."""
+    found = {
+        d.metadata["Name"]: d.version
+        for d in metadata.distributions()
+        if d.metadata["Name"].lower().startswith(PYTHONDATA_PREFIX)
+    }
+    return {**compare_build.python_packages(), **dict(sorted(found.items()))}
+
+
+def build_identity(
+    project: Project,
+    sources: Sources,
+    demo_text: bytes,
+    board: str,
+    toolchain: str,
+    atspeed_clocks: int,
+) -> dict:
+    """Everything that decides a demo bitstream: the project (id, repo, commit, patch and the
+    SHA-256 of every source file), `demo.json`, the board, toolchain and part, N of the boot
+    at-speed check, the harness (`tree_sha256` of `tt_harness` without `RUN_SIDE`, and of
+    `firmware/`), the tools' versions (the flow's and the RISC-V GCC's) and the gateware
+    packages'. `build` records it and reuses a build only when it is equal."""
+    patch = project.patch
+    return {
+        "project": project.id,
+        "repo": project.repo,
+        "commit": project.commit,
+        "patch_sha256": None if patch is None else _sha256(Path(patch)),
+        "inputs": compare_build.source_hashes(sources),
+        "demo_json_sha256": hashlib.sha256(demo_text).hexdigest(),
+        "board": board,
+        "toolchain": toolchain,
+        "part": BOARDS[board].PARTS[toolchain],
+        "atspeed_clocks": atspeed_clocks,
+        "tt_harness_version": __version__,
+        "flow_sha256": tree_sha256(compare_build.FLOW_ROOT, RUN_SIDE),
+        "firmware_sources_sha256": tree_sha256(firmware.FIRMWARE_DIR),
+        "tool_versions": {
+            **compare_build.tool_versions(toolchain),
+            "riscv-gcc": riscv_gcc_version(),
+        },
+        "python_packages": python_packages(),
+    }
+
+
+def reusable(out_dir: Path, identity: dict) -> DemoBuildResult | None:
+    """The build in `out_dir` as its record describes it, if it was made with exactly
+    `identity` and its bitstream is the one recorded; else None (a missing, unreadable or
+    different record, or a changed bitstream: the caller builds)."""
+    out_dir = Path(out_dir).resolve()
+    bitstream = out_dir / f"{arty_demo.TOP}.bit"
+    path = record_path(out_dir)
+    if not (bitstream.is_file() and path.is_file()):
+        return None
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or any(record.get(k) != v for k, v in identity.items()):
+        return None
+    if record.get("bitstream_sha256") != _sha256(bitstream):
+        return None
+    try:
+        num, den = record["achieved_clock_hz"]
+        return DemoBuildResult(
+            bitstream=bitstream,
+            board=record["board"],
+            toolchain=record["toolchain"],
+            part=record["part"],
+            project=record["project"],
+            clock_hz=record["clock_hz"],
+            achieved_clock_hz=Fraction(num, den),
+            timing={k: TimingDomain(**d) for k, d in record["timing"].items()},
+            feedback_source=record["feedback_source"],
+            input_drivers=tuple(tuple(i) for i in record["input_drivers"]),
+            crossings=record["crossings"],
+            resources=record["resources"],
+            log=out_dir / LOG_NAME,
+            prescreen_flagged=record["prescreen_flagged"],
+            atspeed_clocks=record["atspeed_clocks"],
+            limitations=tuple(record["limitations"]),
+            language=record["language"],
+            source_rewrites=tuple(tuple(r) for r in record["source_rewrites"]),
+            reused=True,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None  # a record of another layout: build again
+
+
 def build(
     project_id: str,
     demo_json: Path,
@@ -1198,6 +1346,9 @@ def build(
     Raises `DemoError` for an invalid `demo.json`, `ProjectClockError` for a project clock that
     cannot be made within 0.1%, `TimingError`, `CrossingError`, `InputDriverError` or
     `BuildError` when a gate fails or a tool does. No bitstream is left on failure.
+
+    A build in `out_dir` with the same identity (`build_identity`) is returned as recorded,
+    `reused`, without building (`reusable`); `demo.json` is validated first all the same.
     """
     if board not in BOARDS:
         raise ValueError(f"unknown board {board!r}; known: {', '.join(BOARDS)}")
@@ -1207,13 +1358,6 @@ def build(
         raise ValueError(f"jobs must be 1..{MAX_JOBS}, not {jobs}")
     board_mod = BOARDS[board]
     out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for pattern in _STALE_GLOBS:
-        for stale in out_dir.glob(pattern):
-            stale.unlink()
-    shutil.rmtree(out_dir / "src-nettype-wire", ignore_errors=True)
-    log = out_dir / LOG_NAME
-    log.write_text(f"tt-harness build-demo {project_id} {demo_json} {board} {toolchain}\n")
     text = Path(demo_json).read_bytes()
     if sources is None:
         sources = pool.load_sources(project_id)
@@ -1221,6 +1365,16 @@ def build(
     if project.id != project_id:
         raise ValueError(f"sources are for {project.id}, not {project_id}")
     entry = core.demo_entry(text, project.shuttle)  # DemoError: before anything is built
+    identity = build_identity(project, sources, text, board, toolchain, atspeed_clocks)
+    if (found := reusable(out_dir, identity)) is not None:
+        return found
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for pattern in _STALE_GLOBS:
+        for stale in out_dir.glob(pattern):
+            stale.unlink()
+    shutil.rmtree(out_dir / "src-nettype-wire", ignore_errors=True)
+    log = out_dir / LOG_NAME
+    log.write_text(f"tt-harness build-demo {project_id} {demo_json} {board} {toolchain}\n")
     try:
         screen = prescreen.check(sources, out_dir / "prescreen")
     except prescreen.PrescreenError as e:
@@ -1302,12 +1456,7 @@ def build(
         source_rewrites=tuple(job.rewrites),
     )
     record = {
-        "project": project.id,
-        "commit": project.commit,
-        "demo_json_sha256": hashlib.sha256(text).hexdigest(),
-        "board": board,
-        "toolchain": toolchain,
-        "part": job.part,
+        **identity,
         "clock_hz": entry.clock_hz,
         "achieved_clock_hz": [achieved.numerator, achieved.denominator],
         "mmcm": (
@@ -1322,11 +1471,10 @@ def build(
         "resources": resources,
         "limitations": limitations,
         "source_rewrites": [list(r) for r in job.rewrites],
+        "language": language,
         "prescreen_flagged": screen.flagged,
-        "atspeed_clocks": atspeed_clocks,
         "firmware_sha256": _sha256(gen.firmware_image),
         "bitstream_sha256": _sha256(bitstream),
-        "tt_harness_version": __version__,
     }
     if found.mmcm_readback is not None:
         record["mmcm_readback"] = found.mmcm_readback

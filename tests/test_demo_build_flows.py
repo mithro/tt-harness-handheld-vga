@@ -5,6 +5,8 @@ decide is tested on real report fragments in `tests/test_demo_build.py`."""
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import os
 from fractions import Fraction
@@ -143,9 +145,28 @@ def test_the_vivado_flow_calls_every_gate(tmp_path: Path, monkeypatch, achieved)
     ]
 
 
-def _stopped_build(tmp_path: Path, monkeypatch, toolchain: str, readback, calls: Calls):
-    """`demo_build.build` of a stopped-clock design with the flow, the pre-screen and the
-    generator replaced; the bitstream gate (recorded in `calls`) writes `arty_demo.bit`."""
+DEMO_STOPPED = Path(__file__).parent / "data" / "demo_build" / "tt07-dvd-screensaver-0.json"
+
+
+def _identity(project, sources, text, board, toolchain, atspeed_clocks) -> dict:
+    """A stand-in for `demo_build.build_identity` (which asks the real tools their versions)."""
+    return {
+        "project": project.id,
+        "demo_json_sha256": hashlib.sha256(text).hexdigest(),
+        "board": board,
+        "toolchain": toolchain,
+        "part": demo_build.arty_demo.PARTS[toolchain],
+        "atspeed_clocks": atspeed_clocks,
+    }
+
+
+def _stopped_build(
+    tmp_path: Path, monkeypatch, toolchain: str, readback, calls: Calls, demo: Path = DEMO_STOPPED
+):
+    """`demo_build.build` of a stopped-clock design with the flow, the pre-screen, the
+    generator and the identity replaced; the bitstream gate (recorded in `calls`) writes
+    `arty_demo.bit`, and the flow is recorded in `calls` as `flow`."""
+    monkeypatch.setattr(demo_build, "build_identity", _identity)
     monkeypatch.setattr(
         demo_build.prescreen,
         "check",
@@ -164,7 +185,12 @@ def _stopped_build(tmp_path: Path, monkeypatch, toolchain: str, readback, calls:
     monkeypatch.setattr(demo_build.arty_demo, "generate", lambda *a: gen)
     monkeypatch.setattr(demo_build.core, "achieved_clock", lambda slot: (0, 1))
     found = demo_build.FlowResult({}, {}, (), {}, readback)
-    monkeypatch.setitem(demo_build._FLOWS, toolchain, lambda job: found)
+
+    def flow(job):
+        calls.names.append("flow")
+        return found
+
+    monkeypatch.setitem(demo_build._FLOWS, toolchain, flow)
 
     def release(unchecked, out_dir, log, want):
         assert want.setting is None
@@ -179,7 +205,6 @@ def _stopped_build(tmp_path: Path, monkeypatch, toolchain: str, readback, calls:
         ),
         needs_sv=False,
     )
-    demo = Path(__file__).parent / "data" / "demo_build" / "tt07-dvd-screensaver-0.json"
     return demo_build.build(
         "tt07/tt_um_tinytapeout_dvd_screensaver",
         demo,
@@ -199,7 +224,8 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     # build(): after the flow, the bitstream gate (release_bitstream) in both flows.
     calls = Calls(monkeypatch)
     result = _stopped_build(tmp_path, monkeypatch, toolchain, readback, calls)
-    assert calls.names == ["release_bitstream"]
+    assert calls.names == ["flow", "release_bitstream"]
+    assert result.reused is False
     assert result.feedback_source == demo_build.NO_MMCM
     assert demo_build.LIMIT_STOPPED_CLOCK in result.limitations
     assert demo_build.LIMIT_STOPPED_BUDGET in result.limitations
@@ -210,6 +236,113 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     # The pre-screen's flag reaches the result and the record (the run's verdicts use it).
     assert result.prescreen_flagged is True and record["prescreen_flagged"] is True
     assert result.atspeed_clocks == record["atspeed_clocks"] == 6_000_000
+
+
+@pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
+def test_a_second_build_with_the_same_identity_builds_nothing(
+    tmp_path: Path, monkeypatch, toolchain: str
+) -> None:
+    # The run-demo path: build() again with the same inputs reuses the recorded build.
+    calls = Calls(monkeypatch)
+    first = _stopped_build(tmp_path, monkeypatch, toolchain, None, calls)
+    out = first.bitstream.parent
+    before = {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+    calls.names.clear()
+    again = _stopped_build(tmp_path, monkeypatch, toolchain, None, calls)
+    assert calls.names == []  # no flow, no bitstream gate: nothing built
+    assert again.reused is True
+    assert again == dataclasses.replace(first, reused=True)
+    assert {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()} == before
+
+
+@pytest.mark.parametrize("change", ["demo.json", "identity", "bitstream", "record"])
+def test_a_different_identity_or_a_changed_build_builds_again(
+    tmp_path: Path, monkeypatch, change: str
+) -> None:
+    calls = Calls(monkeypatch)
+    first = _stopped_build(tmp_path, monkeypatch, "vivado", None, calls)
+    out = first.bitstream.parent
+    demo = DEMO_STOPPED
+    if change == "demo.json":
+        demo = tmp_path / "longer.json"
+        demo.write_text(DEMO_STOPPED.read_text().replace("60000", "60001"))
+    elif change == "bitstream":
+        first.bitstream.write_bytes(b"other bits")
+    elif change == "record":
+        demo_build.record_path(out).write_text("{not json")
+    calls.names.clear()
+    if change == "identity":
+        # Any field of the identity: here a tool version that is not the recorded one.
+        monkeypatch.setattr(
+            demo_build,
+            "build_identity",
+            lambda *a: {**_identity(*a), "tool_versions": {"vivado": "Vivado v2099.1"}},
+        )
+        found = demo_build.FlowResult({}, {}, (), {}, None)
+        monkeypatch.setitem(
+            demo_build._FLOWS, "vivado", lambda job: calls.names.append("flow") or found
+        )
+        again = demo_build.build(
+            first.project,
+            demo,
+            "arty",
+            "vivado",
+            out,
+            atspeed_clocks=6_000_000,
+            sources=SimpleNamespace(
+                project=SimpleNamespace(id=first.project, shuttle="tt07", commit="0" * 40),
+                needs_sv=False,
+            ),
+        )
+    else:
+        again = _stopped_build(tmp_path, monkeypatch, "vivado", None, calls, demo)
+    assert calls.names == ["flow", "release_bitstream"]
+    assert again.reused is False
+    assert again.bitstream.read_bytes() == b"bits"
+
+
+def test_the_identity_hashes_the_harness_but_not_its_run_side(tmp_path: Path) -> None:
+    root = tmp_path / "pkg"
+    (root / "host").mkdir(parents=True)
+    (root / "core").mkdir()
+    (root / "core" / "__pycache__").mkdir()
+    (root / "host" / "run.py").write_text("a")
+    (root / "core" / "slot.py").write_text("b")
+    base = demo_build.tree_sha256(root, demo_build.RUN_SIDE)
+    (root / "host" / "run.py").write_text("changed")
+    (root / "core" / "__pycache__" / "slot.pyc").write_bytes(b"cache")
+    assert demo_build.tree_sha256(root, demo_build.RUN_SIDE) == base
+    (root / "core" / "slot.py").write_text("changed")
+    assert demo_build.tree_sha256(root, demo_build.RUN_SIDE) != base
+    assert demo_build.tree_sha256(root) != demo_build.tree_sha256(root, demo_build.RUN_SIDE)
+    # The run side is the host side of a run, and the build does not reach it.
+    assert demo_build.RUN_SIDE == ("host",)
+
+
+def test_the_identity_names_everything_the_bitstream_is_made_from(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(demo_build.compare_build, "tool_versions", lambda t: {"vivado": "v"})
+    monkeypatch.setattr(demo_build, "riscv_gcc_version", lambda: "gcc 14.2.0")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.v").write_text("module a; endmodule\n")
+    project = SimpleNamespace(
+        id="tt07/tt_um_x", repo="https://example.invalid/x", commit="1" * 40, patch=None
+    )
+    sources = SimpleNamespace(project=project, root=tmp_path, files=(src / "a.v",))
+    identity = demo_build.build_identity(project, sources, b"{}", "arty", "vivado", 6_000_000)
+    assert identity["inputs"] == {"src/a.v": hashlib.sha256(b"module a; endmodule\n").hexdigest()}
+    assert identity["demo_json_sha256"] == hashlib.sha256(b"{}").hexdigest()
+    assert identity["tool_versions"] == {"vivado": "v", "riscv-gcc": "gcc 14.2.0"}
+    assert identity["firmware_sources_sha256"] == demo_build.tree_sha256(
+        demo_build.firmware.FIRMWARE_DIR
+    )
+    assert {"migen", "litex", "litex-boards", "pythondata-cpu-vexriscv"} <= set(
+        identity["python_packages"]
+    )
+    assert identity["part"] == demo_build.arty_demo.PARTS["vivado"]
+    assert identity["atspeed_clocks"] == 6_000_000
 
 
 @pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)

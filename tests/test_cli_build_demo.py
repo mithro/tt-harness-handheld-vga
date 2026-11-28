@@ -48,6 +48,7 @@ def env(tmp_path, monkeypatch):
             feedback_source="CLKFBOUT",
             resources={"RAMB36": 26, "RAMB18": 37, "LUT": 7000, "FF": 3700},
             limitations=("a limitation",),
+            reused=False,
         )
 
     def fake_reference(ref_dir, project_id):
@@ -92,6 +93,7 @@ def test_the_arguments_reach_the_build_and_the_bitstream_is_printed(env, capsys)
     assert "project:" in err and "met" in err
     assert "limitation: a limitation" in err
     assert "feedback: CLKFBOUT" in err
+    assert f"build-demo: {ID}: built {out_dir / 'arty_demo.bit'}" in err
 
 
 def test_the_default_out_dir_names_board_toolchain_and_project(env, capsys) -> None:
