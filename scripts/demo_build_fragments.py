@@ -120,6 +120,23 @@ def _slim_netlist(netlist: dict, nets: dict[str, str]) -> dict:
     }
 
 
+def _one_line_per_entry(slim: dict) -> str:
+    """The cut netlist as JSON with each port, net and cell on a line of its own."""
+    ((top, module),) = slim["modules"].items()
+    sections = []
+    for key in ("ports", "netnames", "cells"):
+        entries = ",\n".join(
+            f"   {json.dumps(name)}: {json.dumps(value, sort_keys=True)}"
+            for name, value in sorted(module[key].items())
+        )
+        sections.append(f"  {json.dumps(key)}: {{\n{entries}\n  }}")
+    body = ",\n".join(sections)
+    return (
+        f'{{"comment": {json.dumps(slim["comment"])},\n "modules": {{{json.dumps(top)}: {{\n'
+        f"{body}\n}}}}}}\n"
+    )
+
+
 def _instance(top_v: str, nets: dict[str, str]) -> str:
     block = re.search(
         rf"^\w+\s+{re.escape(PROJECT_INSTANCE)}\s*\(.*?^\);\n", top_v, re.MULTILINE | re.DOTALL
@@ -151,9 +168,7 @@ def main() -> int:
     nets = input_gate.input_nets(top_v, PROJECT_INSTANCE)
     netlist = json.loads((openxc7 / f"{arty_demo.TOP}.json").read_text())
     slim = _slim_netlist(netlist, nets)
-    (OUT / "yosys-project-inputs.json").write_text(
-        json.dumps(slim, indent=1, sort_keys=True) + "\n"
-    )
+    (OUT / "yosys-project-inputs.json").write_text(_one_line_per_entry(slim))
     (OUT / "dvd-top-instance.v").write_text(_instance(top_v, nets))
     for path in sorted(OUT.iterdir()):
         print(f"{path.name}: {path.stat().st_size} bytes")
