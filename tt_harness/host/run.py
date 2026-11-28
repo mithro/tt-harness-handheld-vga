@@ -35,6 +35,7 @@ import binascii
 import gzip
 import hashlib
 import json
+import os
 import queue
 import re
 import secrets
@@ -50,8 +51,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from tt_harness import demo_build, verdict
 from tt_harness.compare.recorder import frame_length, header
-from tt_harness.host import board_host
+from tt_harness.host import board_host, demo_console
 
 REMOTE_SCRIPT = Path(board_host.__file__)
 PREFIX = board_host.PREFIX
@@ -67,6 +69,7 @@ _USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 _UART = re.compile(r"/dev/serial/by-id/[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 _BITSTREAM = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.bit")
 _LOADER_ARG = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+_LISTENING = b"TTHR listening "
 _SHA_LINE = re.compile(r"^([0-9a-f]{64})\s+\*?(\S+)$")
 
 
@@ -113,11 +116,21 @@ class Stream(Protocol):
     def kill(self) -> None: ...
 
 
+class Duplex(Protocol):
+    """A remote command left running whose standard input and output carry raw bytes."""
+
+    def write(self, data: bytes) -> None: ...
+    # Some bytes, or b"" when `timeout_s` passed with none; EOFError once the output ended.
+    def read(self, timeout_s: float) -> bytes: ...
+    def close(self) -> None: ...
+
+
 class Runner(Protocol):
     """Runs commands, given as lists of words, on the board host."""
 
     def run(self, argv: Sequence[str], *, input: bytes | None = None, timeout: float) -> Result: ...
     def start(self, argv: Sequence[str]) -> Stream: ...
+    def duplex(self, argv: Sequence[str]) -> Duplex: ...
 
 
 def check_board(board: Board) -> None:
@@ -225,6 +238,75 @@ class _SshStream:
             self._proc.stdout.close()
 
 
+class _SshDuplex:
+    """`Duplex` over OpenSSH: stdin and stdout are pipes of raw bytes; stderr is kept apart
+    (an OpenSSH warning must not land among the bytes) and reported when the output ends."""
+
+    def __init__(self, cmd: list[str]) -> None:
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        self._chunks: queue.Queue[bytes | None] = queue.Queue()
+        self._stderr: list[bytes] = []
+        self._ended = False
+        self._threads = [
+            threading.Thread(target=self._pump, daemon=True),
+            threading.Thread(target=self._drain, daemon=True),
+        ]
+        for t in self._threads:
+            t.start()
+
+    def _pump(self) -> None:
+        fd = self._proc.stdout.fileno()
+        while chunk := os.read(fd, 65536):
+            self._chunks.put(chunk)
+        self._chunks.put(None)
+
+    def _drain(self) -> None:
+        for raw in self._proc.stderr:
+            self._stderr.append(raw)
+
+    def write(self, data: bytes) -> None:
+        try:
+            self._proc.stdin.write(data)
+            self._proc.stdin.flush()
+        except (BrokenPipeError, ValueError) as e:
+            raise EOFError(f"the remote command has ended: {self._said()}") from e
+
+    def read(self, timeout_s: float) -> bytes:
+        if self._ended:
+            raise EOFError(f"the remote command has ended: {self._said()}")
+        try:
+            chunk = self._chunks.get(timeout=max(0.0, timeout_s))
+        except queue.Empty:
+            return b""
+        if chunk is None:
+            self._ended = True
+            raise EOFError(f"the remote command has ended: {self._said()}")
+        return chunk
+
+    def _said(self) -> str:
+        return " ".join(_text(b"".join(self._stderr)).split())[-300:]
+
+    def close(self) -> None:
+        if self._proc.stdin and not self._proc.stdin.closed:
+            try:
+                self._proc.stdin.close()
+            except BrokenPipeError:
+                pass
+        try:
+            self._proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self._proc.terminate()
+            try:
+                self._proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+        for t in self._threads:
+            t.join(10)
+
+
 class SshRunner:
     """Runs each command with `ssh`, non-interactively."""
 
@@ -290,6 +372,9 @@ class SshRunner:
 
     def start(self, argv: Sequence[str]) -> _SshStream:
         return _SshStream(self.command(argv))
+
+    def duplex(self, argv: Sequence[str]) -> _SshDuplex:
+        return _SshDuplex(self.command(argv))
 
 
 # who is using the board ---------------------------------------------------------------
@@ -535,3 +620,94 @@ def record(
     out.write_bytes(data)
     meta_path(out).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
     return out
+
+
+# a demo run ----------------------------------------------------------------------------------
+
+
+class _Listening:
+    """A `Transport` on a board host's relay: skips everything up to its `listening` line."""
+
+    def __init__(self, duplex: Duplex, timeout_s: float) -> None:
+        self.duplex = duplex
+        buf = bytearray()
+        deadline = time.monotonic() + timeout_s
+        while (at := buf.find(_LISTENING)) < 0 or buf.find(b"\n", at) < 0:
+            left = deadline - time.monotonic()
+            chunk = duplex.read(left) if left > 0 else b""
+            if not chunk:
+                said = bytes(buf[-300:]).decode(errors="replace")
+                raise RunError(f"the console relay did not start listening: {said!r}")
+            buf += chunk
+        end = buf.find(b"\n", at)
+        self.listening = json.loads(bytes(buf[at + len(_LISTENING) : end]))
+        self.rest = bytes(buf[end + 1 :])
+
+    def write(self, data: bytes) -> None:
+        self.duplex.write(data)
+
+    def read(self, timeout_s: float) -> bytes:
+        return self.duplex.read(timeout_s)
+
+
+def run_demo(
+    build: demo_build.DemoBuildResult,
+    board: Board,
+    reference: verdict.Reference,
+    *,
+    out_dir: Path,
+    runner: Runner | None = None,
+) -> demo_console.DemoRunResult:
+    """Load `build` on `board` and run `run_checks` over its console.
+
+    The board host's activity check first (`BoardBusy`, nothing uploaded); then a private
+    directory with `board_host.py` and the bitstream; the console relay (`board_host.py
+    console`) is started and listening before the bitstream is loaded, so the boot report is
+    not missed; the directory is removed whatever happens (which also stops the relay).
+    """
+    check_board(board)
+    bits = Path(build.bitstream).read_bytes()
+    if not _BITSTREAM.fullmatch(build.bitstream.name):
+        raise ValueError(f"bitstream file name {build.bitstream.name!r} is not plain")
+    runner = runner or SshRunner(board)
+    activity = board_activity(board, runner)
+    if activity.busy:
+        raise BoardBusy(board, activity.reasons)
+    remote = f"/home/{board.user}/tt-harness-demo-{secrets.token_hex(6)}"
+    script = f"{remote}/{REMOTE_SCRIPT.name}"
+    remote_bits = f"{remote}/{build.bitstream.name}"
+    duplex = None
+    failed = True
+    _must(runner, ["mkdir", "-m", "700", remote], f"creating {remote}")
+    try:
+        _upload(runner, {script: REMOTE_SCRIPT.read_bytes(), remote_bits: bits})
+        argv = [
+            "python3",
+            script,
+            "console",
+            "--uart",
+            board.uart,
+            "--baud",
+            str(demo_console.BAUD),
+        ]
+        duplex = runner.duplex(_checked(argv))
+        transport = _Listening(duplex, LISTEN_TIMEOUT_S)
+        _must(
+            runner,
+            ["openFPGALoader", *board.loader_args, remote_bits],
+            "loading the bitstream",
+            timeout=LOAD_TIMEOUT_S,
+        )
+        console = demo_console.Console(transport, transport.rest, time_scale=1.0)
+        result = demo_console.run_checks(console, build, reference, out_dir)
+        failed = False
+    finally:
+        if duplex is not None:
+            duplex.close()
+        try:
+            _must(runner, ["rm", "-rf", "--", remote], f"removing {remote} from the board host")
+        except RunError as e:
+            if not failed:
+                raise
+            print(f"tt-harness: warning: {e}", file=sys.stderr)
+    return result

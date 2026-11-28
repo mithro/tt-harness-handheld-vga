@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from tt_harness import clock_build as cb
-from tt_harness import demo_build, demo_netlist, mmcm_fasm, pool
+from tt_harness import demo_build, demo_netlist, mmcm_fasm, pool, verdict
 from tt_harness.build import BuildError, InputDriverError, TimingError
 from tt_harness.core import cdc, clocking
 from tt_harness.demo import validate
@@ -459,8 +459,15 @@ def _real_build(tmp_path: Path, project_id: str, toolchain: str) -> demo_build.D
         sources = pool.load_sources(project_id)
     except FileNotFoundError as e:
         pytest.skip(f"{project_id} is not fetched: {e}")
+    ref = verdict.load_reference(verdict.default_reference_dir(), project_id)
     return demo_build.build(
-        project_id, DEMOS[project_id], "arty", toolchain, tmp_path / toolchain, sources=sources
+        project_id,
+        DEMOS[project_id],
+        "arty",
+        toolchain,
+        tmp_path / toolchain,
+        atspeed_clocks=ref.clocks,
+        sources=sources,
     )
 
 

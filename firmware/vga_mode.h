@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 
+#include "firmware_limits.h"
 #include "text.h"
 
 struct vga_timing {
@@ -28,7 +29,7 @@ struct vga_capture {
     uint32_t nominal_clock_hz;  // the row's project clock
 };
 
-#define VGA_MAX_STEP 3
+// VGA_MAX_STEP is in firmware_limits.h (tt_harness/soc/limits.py)
 
 // 1 and the capture for a known mode; 0 if the timing is not one (classify gives None).
 int vga_classify(const struct vga_timing *m, uint32_t fb_width, uint32_t fb_height,

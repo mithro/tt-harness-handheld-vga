@@ -95,16 +95,27 @@ Lessons from capturing real boards (from the `tt-vga-capture` project):
 - Exact reference: the testbench computes one FNV-1a 64-bit hash per frame over
   native-resolution RGB888, row-major, each channel being the 2-bit value times 85. The
   function is at `ttvga/harness/tb.cpp:237`.
-- The per-frame hash lists are published since 2026-11-23 (commit 3505405 of
-  `tinytapeout-vga-videos`), for all 408 projects with frames, now at
+- The per-frame hash lists are published since 2026-11-23 (commit
+  [3505405](https://github.com/mithro/tinytapeout-vga-videos/commit/3505405096b6d107e40a4c04ca114a2db2babdb5)
+  of [`tinytapeout-vga-videos`](https://github.com/mithro/tinytapeout-vga-videos)), for all
+  408 projects with frames, now at
   `data/results/<shuttle>/<macro>/frames/tb-v1/frame_hashes.fnv1a64-tb2026-rgb888.txt`.
   They were first at `data/results/<shuttle>/<macro>/frame_hashes.txt` and moved in commit
-  `e112cdb`; "The hash lines did not change, and neither did `hash_offset_basis`"
-  ([`docs/consumers.md` at 26b1004](https://github.com/mithro/tinytapeout-vga-videos/blob/26b1004/docs/consumers.md)).
-  The file has `#` comment lines, then `key: value` lines (id,
-  mode, width, height, clock_hz, clocks_per_pixel, capture_after_clock, frames), then one
-  hash per line, frame 0 first. Frame 0 starts at the first vsync-pulse end after
-  `capture_after_clock`; clock 0 is the first clock of the reset sequence.
+  [e112cdb](https://github.com/mithro/tinytapeout-vga-videos/commit/e112cdb8f01f07872ffb4af39270e5524a42d552);
+  "The hash lines did not change, and neither did `hash_offset_basis`"
+  ([`docs/consumers.md` at 26b1004](https://github.com/mithro/tinytapeout-vga-videos/blob/26b10048c043b7ab53e3f6f8fac2059740492b6b/docs/consumers.md)).
+  `consumers.md` ("Hash inputs") also defines XXH3-128 over rgb6
+  (`frame_hashes.xxh3-128-rgb6.txt`), but at 26b1004 "The archive has no `frames/` subtree.
+  There are no traces, stores, PNGs, pages or `xxh3-128-rgb6` files to download yet"; they
+  come with the re-run of all projects with traces. This project's framebuffer read-back compares pixels, not hashes
+  ([`tt_harness/host/readback.py`](../tt_harness/host/readback.py)).
+  Since e112cdb the files are in vgacap's hash-file format
+  ([frames-format.md](https://github.com/mithro/vgacap/blob/4a3c6701638c67956b54d5dee8f589e89e869b32/docs/frames-format.md)),
+  which `consumers.md` links to and does not restate. The old `frame_hashes.txt` had `#`
+  comment lines, then `key: value` lines (id, mode, width, height, clock_hz,
+  clocks_per_pixel, capture_after_clock, frames), then one hash per line, frame 0 first.
+  Frame 0 starts at the first vsync-pulse end after `capture_after_clock`; clock 0 is the
+  first clock of the reset sequence.
 - **Those hashes are not standard FNV-1a 64.** `ttvga/harness/tb.cpp:238` has the offset
   basis as 1469598103934665603 (0x14650fb0739d0383); the standard one is
   14695981039346656037 (0xcbf29ce484222325). A standard FNV-1a over the correct pixels
@@ -113,7 +124,7 @@ Lessons from capturing real boards (from the `tt-vga-capture` project):
   agree. Resolved on 2026-11-24: the videos project kept the
   hashes and documented the constant. Each `frame_hashes.fnv1a64-tb2026-rgb888.txt` carries a
   `hash_offset_basis` line (0x14650fb0739d0383); pass that value to the FNV routine when
-  comparing. Pushed to `mithro/tinytapeout-vga-videos` main (148ccf5..87cea85). The videos testbench's clock counter is the
+  comparing. Pushed to [`mithro/tinytapeout-vga-videos`](https://github.com/mithro/tinytapeout-vga-videos) main ([148ccf5..87cea85](https://github.com/mithro/tinytapeout-vga-videos/compare/148ccf5...87cea85)). The videos testbench's clock counter is the
   per-clock sample index plus 1.
 - `tt-harness-fpga-vga`'s own reference files use standard FNV-1a 64. Its
   `reference.json` schema 3 has, among others: id, profile, clock_hz, clock_declared, reset_clocks, ui_in,

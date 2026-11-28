@@ -106,9 +106,11 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from importlib import metadata
 from pathlib import Path
 from typing import Literal
 
@@ -1711,10 +1713,83 @@ def source_hashes(sources: Sources) -> dict[str, str]:
     return {f.relative_to(sources.root).as_posix(): _sha256(f) for f in sources.files}
 
 
-def build_identity(project: Project, board: str, toolchain: str, clocks: int, baud: int) -> dict:
-    """What decides a compare bitstream besides the source files and the harness code.
+# The flow's sources: every file of the `tt_harness` package (its code, the board layers, the
+# Tcl and the simulation harnesses). The package version is always 0.0.0, so it is these
+# files, not `__version__`, that say which flow made a bitstream.
+FLOW_ROOT = Path(__file__).resolve().parent
 
-    `build_compare` records it; `run-compare` reuses a bitstream only when it is equal.
+
+def flow_sha256() -> str:
+    """SHA-256 over every file under `FLOW_ROOT` (Python caches left out): for each, in the
+    order of its path relative to `FLOW_ROOT`, the path, a NUL, its length in decimal, a NUL
+    and its bytes. A changed, added, removed or renamed file changes it."""
+    digest = hashlib.sha256()
+    files = sorted(
+        (p.relative_to(FLOW_ROOT).as_posix(), p)
+        for p in FLOW_ROOT.rglob("*")
+        if p.is_file() and "__pycache__" not in p.relative_to(FLOW_ROOT).parts
+    )
+    for rel, path in files:
+        data = path.read_bytes()
+        digest.update(f"{rel}\0{len(data)}\0".encode() + data)
+    return digest.hexdigest()
+
+
+def _version_lines(cmd: list[str], what: str) -> list[str]:
+    """The lines a version command prints; RuntimeError if it fails or prints nothing."""
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    if done.returncode != 0 or not lines:
+        said = " ".join((done.stdout + done.stderr).split())[-300:]
+        raise RuntimeError(f"{what} version: exit {done.returncode}: {said}")
+    return lines
+
+
+def tool_versions(toolchain: str) -> dict[str, str]:
+    """The versions of the tools a `toolchain` build runs, as they print them.
+
+    openXC7: the first line of `yosys -V` and of `nextpnr-xilinx --version` (fasm2frames and
+    xc7frames2bit come in nextpnr-xilinx's openXC7 bundle and print no version). Vivado: the
+    first line of `vivado -version` and its `SW Build` line. A missing tool is a
+    `FileNotFoundError`; a version command that fails, a `RuntimeError`.
+    """
+    if toolchain == "openxc7":
+        return {
+            "yosys": _version_lines([str(_tool("yosys")), "-V"], "yosys")[0],
+            "nextpnr-xilinx": _version_lines(
+                [str(_tool("nextpnr-xilinx")), "--version"], "nextpnr-xilinx"
+            )[0],
+        }
+    if toolchain == "vivado":
+        settings = tools.vivado_settings()
+        if settings is None:
+            raise FileNotFoundError(f"Vivado not installed: no {tools.VIVADO_SETTINGS}")
+        lines = _version_lines(
+            ["bash", "-c", f'source "{settings}" && exec vivado -version'], "vivado"
+        )
+        build_line = next((ln for ln in lines if ln.startswith("SW Build")), None)
+        if build_line is None:
+            raise RuntimeError(f"vivado version: no 'SW Build' line in {lines}")
+        return {"vivado": lines[0], "vivado_sw_build": build_line}
+    raise ValueError(f"unknown toolchain {toolchain!r}; known: {', '.join(TOOLCHAINS)}")
+
+
+# The Python packages that generate the gateware the harness builds around a project.
+GATEWARE_PACKAGES = ("migen", "litex", "litex-boards")
+
+
+def python_packages() -> dict[str, str]:
+    """The installed versions of `GATEWARE_PACKAGES` (`importlib.metadata`); a missing one is
+    a `PackageNotFoundError`."""
+    return {name: metadata.version(name) for name in GATEWARE_PACKAGES}
+
+
+def build_identity(project: Project, board: str, toolchain: str, clocks: int, baud: int) -> dict:
+    """What decides a compare bitstream besides the project's source files.
+
+    `build_compare` records it; `run-compare` reuses a bitstream only when it is equal. The
+    harness's own part is `flow_sha256` (its files), `tool_versions` (the tools') and
+    `python_packages` (the gateware generators').
     """
     patch = project.patch
     return {
@@ -1729,6 +1804,9 @@ def build_identity(project: Project, board: str, toolchain: str, clocks: int, ba
         "baud": baud,
         "settle": SETTLE,
         "tt_harness_version": __version__,
+        "flow_sha256": flow_sha256(),
+        "tool_versions": tool_versions(toolchain),
+        "python_packages": python_packages(),
     }
 
 
@@ -1919,7 +1997,13 @@ def build_compare(
         input_drivers=tuple(job.input_drivers),
         limitations=tuple(limitations),
     )
-    write_record(
-        out_dir, board, build_record(project, sources, board, toolchain, clocks, baud, result)
-    )
+    # A bitstream without its record would be rebuilt anyway; one with a record that says
+    # something else would be trusted. Neither is left: no record, no bitstream.
+    try:
+        write_record(
+            out_dir, board, build_record(project, sources, board, toolchain, clocks, baud, result)
+        )
+    except BaseException:
+        bitstream.unlink(missing_ok=True)
+        raise
     return result

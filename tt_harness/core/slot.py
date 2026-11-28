@@ -142,7 +142,9 @@ design's INTERNAL state stays where the stimulus left it.
 `uio_in` is the constant 0.
 
 Simulation: `sim_clock=True` instantiates no `ProjectClock` and leaves the clock of domain
-`project` for the test bench to drive; reset cells are emitted in their behavioural form so
+`project` for the test bench to drive (gated by `clock_enable_x`, the registered
+`clock_enable`, through a model of `ProjectClock`'s two-flop CE synchroniser and its
+BUFGCE: `tt_harness/sim/soc_main.cpp`); reset cells are emitted in their behavioural form so
 Verilator and Migen's Verilog output work. The real clock path (MMCM) is exercised by builds.
 `clock_hz == 0` (clock stopped, as on the demo board): no MMCM, the project clock is the
 constant 0, `locked` and `clock_running` read 0 and every system-side operation still
@@ -211,6 +213,7 @@ class ProjectSlot(Module):
         self.clock_enable = Signal()
         self.locked = Signal()
         self.clock_running = Signal()
+        self.released = Signal(reset_less=True)
         # project-domain: the design's raw outputs and the pins driven into it.
         self.uo_out = Signal(8)
         self.uio_out = Signal(8)
@@ -251,9 +254,15 @@ class ProjectSlot(Module):
         # request is low, so after the release was written, with whatever `ena`,
         # `gamepad_enable` and `ui_in` are then.
         ce_x = Signal()
+        # The registered clock enable that gates the project clock (ProjectClock.enable); the
+        # SoC simulation, which drives the clock itself, gates it with this signal too.
+        self.clock_enable_x = ce_x
         self.rst_req = rst_req = Signal(reset=1)
         mark(ce_x, CDC_SOURCE)  # read by ProjectClock's enable synchroniser
         mark(rst_req, CDC_SOURCE)  # the asynchronous clear of the reset flops
+        # `released`: `rst_n` has been written 1 since configuration (the reset request
+        # was cleared). Reset-less: the SoC's own reset (a soft reboot) keeps it.
+        self.sync += If(~rst_req, self.released.eq(1))
         self.sync += [
             ce_x.eq(self.clock_enable),
             If(~self.rst_n, rst_req.eq(1)).Elif(
@@ -280,6 +289,7 @@ class ProjectSlot(Module):
 
         # The delivered control word (project registers, all four fields from one word).
         release_s = ctl_x.dst[CTL_RELEASE]
+        self.release_s = release_s  # for `attach`: a held at-speed check waits for it
         ena_s = ctl_x.dst[CTL_ENA]
         gp_s = ctl_x.dst[CTL_GAMEPAD]
         ui_cap = ctl_x.dst[CTL_UI_IN:]
@@ -359,6 +369,7 @@ class ProjectSlot(Module):
             self.override_rst.eq(check.override_rst),
             self.override_ui_in.eq(check.override_ui_in),
             check.uo_out.eq(self.uo_out),
+            check.release.eq(self.release_s),
         ]
 
     def do_finalize(self) -> None:

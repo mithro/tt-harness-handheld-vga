@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import os
+import zlib
 from pathlib import Path
 
 import pytest
@@ -389,3 +390,19 @@ def test_real_tt08_logo_reference():
     assert ref.reset_clocks == 10
     span = ref.samples[: ref.clocks]
     assert verdict.compare(ok(span), span, flagged=False).kind == "exact"
+
+
+def test_compare_crc_exact_mismatch_and_flagged():
+    span = bytes(range(256)) * 4
+    crc = zlib.crc32(span)
+    assert verdict.compare_crc(crc, span, False) == verdict.Verdict("exact", None, "")
+    assert verdict.compare_crc(crc, span, True).kind == "exact"
+    other = verdict.compare_crc(crc ^ 1, span, False)
+    assert other.kind == "mismatch" and other.first_diff_clock is None
+    assert f"0x{crc ^ 1:08x}" in other.detail and f"0x{crc:08x}" in other.detail
+    assert "1024 clocks" in other.detail
+    assert verdict.compare_crc(crc ^ 1, span, True).kind == "nondeterministic"
+
+
+def test_compare_crc_of_an_empty_span_is_inconclusive():
+    assert verdict.compare_crc(0, b"", False).kind == "inconclusive"

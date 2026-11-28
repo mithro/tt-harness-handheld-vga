@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The firmware's limits, defined once: what `firmware/demo_parse.c` can hold of a
-`demo.json`, its "firmware limit: ..." messages, and the same check in Python.
+`demo.json`, its "firmware limit: ..." messages, and the same check in Python; and the
+console's command length, the capture's largest step and the boot at-speed check's time
+limit, which the host side reads from here too.
 
 The firmware has no dynamic memory, so a file the board's validator accepts can still be more
 than it holds. `header()` is the C form (`firmware_limits.h`, written into the build by
@@ -33,6 +35,11 @@ SHUTTLE_MAX = 64  # bytes of the shuttle name with its NUL
 MAX_DIGITS = 100  # significant digits of a number literal
 MAX_MS = 2**31 - 1  # duration_ms and wait_ms: the runner's clock is 32 bits, compared signed
 MAX_U32 = 2**32 - 1  # address, subtile, clock_hz
+
+# The console and the capture (firmware/main.c, firmware/vga_mode.c).
+COMMAND_MAX = 39  # bytes of a console command line, without its newline
+VGA_MAX_STEP = 3  # the capture's h_step and v_step are 2 bits (tt_harness.core.vga.VgaCapture)
+ATSPEED_MARGIN_MS = 100  # the boot at-speed check may take this long beyond its N clocks
 
 TOKENS = f"{PREFIX}more than {MAX_TOKENS} JSON tokens (DEMO_MAX_TOKENS)"
 TEXT = f"{PREFIX}more than {MAX_TEXT} bytes of JSON (DEMO_MAX_TEXT)"
@@ -69,6 +76,24 @@ def value(where: str, field: str, v: int, limit: int) -> str:
     return f"{PREFIX}{where}{VALUE_FIELD}{field}{VALUE_IS}{v}{VALUE_MORE}{limit}"
 
 
+def atspeed_limit_ms(clocks: int, clock_hz: int) -> int:
+    """How long the firmware waits for the boot at-speed check of `clocks` project clocks at
+    `clock_hz` (> 0): `clocks * 1000 // clock_hz + ATSPEED_MARGIN_MS`, as `firmware/main.c`
+    computes it. ValueError when `clocks` is not 1..MAX_U32 or the time is over MAX_MS (the
+    firmware's clock is 32 bits, compared signed)."""
+    if type(clocks) is not int or not 1 <= clocks <= MAX_U32:
+        raise ValueError(f"at-speed clocks must be 1..{MAX_U32}, not {clocks!r}")
+    if type(clock_hz) is not int or clock_hz < 1:
+        raise ValueError(f"clock_hz must be positive, not {clock_hz!r}")
+    limit = clocks * 1000 // clock_hz + ATSPEED_MARGIN_MS
+    if limit > MAX_MS:
+        raise ValueError(
+            f"an at-speed check of {clocks} clocks at {clock_hz} Hz takes up to {limit} ms, "
+            f"more than {MAX_MS}"
+        )
+    return limit
+
+
 def _c_string(text: str) -> str:
     assert all(32 <= ord(c) < 127 for c in text), text
     escaped = text.replace("\\", "\\\\").replace('"', '\\"')
@@ -87,6 +112,9 @@ def header() -> str:
         ("DEMO_SHUTTLE_MAX", SHUTTLE_MAX),
         ("PY_MAX_DIGITS", MAX_DIGITS),
         ("DEMO_NOT_SHOWN_ROOM", NOT_SHOWN_ROOM),
+        ("CONSOLE_COMMAND_MAX", COMMAND_MAX),
+        ("VGA_MAX_STEP", VGA_MAX_STEP),
+        ("ATSPEED_MARGIN_MS", ATSPEED_MARGIN_MS),
     ]
     unsigned = [("DEMO_MAX_MS", MAX_MS), ("DEMO_MAX_U32", MAX_U32)]
     strings = [

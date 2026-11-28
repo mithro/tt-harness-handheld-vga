@@ -62,14 +62,16 @@ marked `board` use a real board and run only with `--board`.
 
 The `tt-harness` command (`uv run tt-harness --help`) has these sub-commands:
 
-| Sub-command | What it does |
-|---|---|
-| `fetch` | fetch a design's sources and print the source root |
-| `reference` | simulate a design with Verilator and dump `uo_out` once per clock |
-| `build-compare` | build the compare bitstream for a design and gate it on timing |
-| `verdict` | compare a UART recording with the shared reference and print JSON |
-| `run-compare` | build, run on a board over SSH, record and compare; print JSON |
-| `pool-sim` | run every pool design through the simulated compare build |
+| Sub-command | Design | `demo.json` | Board | Other input | Prints |
+|---|---|---|---|---|---|
+| `fetch` | one | no | no | none | source root path |
+| `reference` | one | no | no | none | Verilator `uo_out` dump path |
+| `build-compare` | one | no | no | none | timing-gated compare bitstream path |
+| `build-demo` | one | yes | no | shared reference | gated demo bitstream path |
+| `verdict` | one | no | no | UART recording | verdict JSON |
+| `run-compare` | one | no | yes | shared reference | board run verdict JSON |
+| `run-demo` | one | yes | yes | shared reference | at-speed and framebuffer verdicts JSON |
+| `pool-sim` | first test pool | no | no | none | simulation verdict per design |
 
 One build, with the open flow, after installing the tools:
 
@@ -87,12 +89,28 @@ uv run tt-harness pool-sim --clocks 1300000 --jobs 8
 Two sibling checkouts are read as files (never imported), found through these
 environment variables:
 
-| Variable | Default | Holds |
-|---|---|---|
-| `TT_VIDEOS_REPO` | `~/github/TinyTapeout/tinytapeout-vga-videos` | the manifest of designs ([tinytapeout-vga-videos](https://github.com/mithro/tinytapeout-vga-videos)) |
-| `TT_REFERENCE_DIR` | `~/github/TinyTapeout/tt-harness-fpga-vga/work/reference` | the shared reference simulations ([tt-harness-fpga-vga](https://github.com/mithro/tt-harness-fpga-vga)) |
+| Variable | Default | Holds | Repository |
+|---|---|---|---|
+| `TT_VIDEOS_REPO` | `~/github/TinyTapeout/tinytapeout-vga-videos` | design manifest | [tinytapeout-vga-videos](https://github.com/mithro/tinytapeout-vga-videos) |
+| `TT_REFERENCE_DIR` | `~/github/TinyTapeout/tt-harness-fpga-vga/work/reference` | shared reference simulations | [tt-harness-fpga-vga](https://github.com/mithro/tt-harness-fpga-vga) |
 
-Both can also be given per command (`--videos-repo`, `--reference-dir`).
+The sub-commands that also take them as options:
+
+| Option | Overrides | Sub-commands |
+|---|---|---|
+| `--videos-repo` | `TT_VIDEOS_REPO` | `fetch` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `reference` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `build-compare` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `build-demo` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `verdict` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `run-compare` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `run-demo` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `build-demo` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `verdict` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `run-compare` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `run-demo` |
+
+`pool-sim` reads the two variables only.
 
 ## Documentation
 

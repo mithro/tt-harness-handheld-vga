@@ -305,6 +305,7 @@ class HarnessCore(Module):
             s.clock_enable,
             c.start,
             c.abort,
+            c.hold,
             c.clocks,
             *self.settings.values(),
             self.fb.rd_addr,
@@ -346,8 +347,14 @@ class SlotCSR(LiteXModule, AutoCSR):
                         " 0.39 MHz)."
                     ),
                 ),
+                CSRField(
+                    "released",
+                    description=(
+                        "`rst_n` has been written 1 since configuration; a soft reboot keeps it."
+                    ),
+                ),
             ],
-            description="Project clock status.",
+            description="Project clock and reset status.",
         )
         self.comb += [
             slot.ena.eq(self._ena.storage),
@@ -356,6 +363,7 @@ class SlotCSR(LiteXModule, AutoCSR):
             slot.clock_enable.eq(self._clock_enable.storage),
             self._status.fields.locked.eq(slot.locked),
             self._status.fields.clock_running.eq(slot.clock_running),
+            self._status.fields.released.eq(slot.released),
         ]
 
 
@@ -529,6 +537,13 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
                     pulse=True,
                     description="Abort the check; wins over a start in the same write.",
                 ),
+                CSRField(
+                    "hold",
+                    description=(
+                        "Sampled with `start`: the check holds the design in reset until"
+                        " `slot_rst_n` is released, then releases it inside the window."
+                    ),
+                ),
             ],
             description="At-speed check commands.",
         )
@@ -536,6 +551,13 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
             fields=[
                 CSRField("busy", description="A start was given and has not finished."),
                 CSRField("done", description="The most recent start finished: `crc` is valid."),
+                CSRField(
+                    "armed",
+                    description=(
+                        "The most recent start has begun; with `hold`, the check holds the"
+                        " design's reset and `slot_rst_n` may be released."
+                    ),
+                ),
             ],
             description="At-speed check state.",
         )
@@ -550,15 +572,22 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
             check.clocks.eq(self._clocks.storage),
             check.start.eq(self._control.fields.start),
             check.abort.eq(self._control.fields.abort),
+            check.hold.eq(self._control.fields.hold),
             self._status.fields.busy.eq(check.busy),
             self._status.fields.done.eq(check.done),
+            self._status.fields.armed.eq(check.armed),
             self._crc.status.eq(check.crc),
         ]
 
 
 class InfoCSR(LiteXModule, AutoCSR):
     def __init__(
-        self, clock_hz: int, achieved: tuple[int, int], fb_size: tuple[int, int], pmods: int
+        self,
+        clock_hz: int,
+        achieved: tuple[int, int],
+        fb_size: tuple[int, int],
+        pmods: int,
+        atspeed_clocks: int,
     ) -> None:
         num, den = achieved
         self._clock_hz = CSRStatus(
@@ -585,7 +614,13 @@ class InfoCSR(LiteXModule, AutoCSR):
             ],
             description="The project's declared Pmods.",
         )
+        self._atspeed_clocks = CSRStatus(
+            32,
+            reset=atspeed_clocks,
+            description="N of the boot at-speed check: the reference's clock count.",
+        )
         for csr in (
+            self._atspeed_clocks,
             self._clock_hz,
             self._clock_hz_num,
             self._clock_hz_den,
@@ -609,6 +644,9 @@ class HarnessSoC(SoCCore):
     provide `serial`, and the caller adds the CRG (`sys` domain). `project_name` is the
     manifest id `<shuttle>/<macro>`. `pmods`: the project's declared Pmods (`PMODS`).
     `reference_ui_in`: the reference stimulus' fixed `ui_in`, for the at-speed check.
+    `atspeed_clocks`: N of the at-speed check the firmware runs at boot, the reference's
+    `clocks` (`info_atspeed_clocks`); its time limit must fit the firmware's clock
+    (`limits.atspeed_limit_ms`).
     `cpu_type=None` is the test configuration (module docstring): no CPU, ROM, SRAM, main
     RAM or UART, only the CSR bus, which a register test drives from a simulated master.
     `sevenseg_window_log2` overrides the window chosen from the clock.
@@ -629,6 +667,7 @@ class HarnessSoC(SoCCore):
         *,
         pmods: Sequence[str],
         reference_ui_in: int,
+        atspeed_clocks: int,
         cpu_type: str | None = "vexriscv",
         sevenseg_window_log2: int | None = None,
         main_ram_size: int = MAIN_RAM_SIZE,
@@ -643,6 +682,10 @@ class HarnessSoC(SoCCore):
                 f"{slot.clock_hz} Hz"
             )
         flags = pmod_flags(pmods)
+        if entry.clock_hz:
+            limits.atspeed_limit_ms(atspeed_clocks, entry.clock_hz)  # ValueError if it cannot
+        elif type(atspeed_clocks) is not int or not 1 <= atspeed_clocks <= limits.MAX_U32:
+            raise ValueError(f"at-speed clocks must be 1..{limits.MAX_U32}, not {atspeed_clocks!r}")
         if sevenseg_window_log2 is None:
             sevenseg_window_log2 = sevenseg_window_log2_for(slot.clock_hz)
 
@@ -676,7 +719,7 @@ class HarnessSoC(SoCCore):
         self.vga = VgaCSR(core, with_readback)
         self.sevenseg = SevenSegCSR(core, sevenseg_window_log2)
         self.atspeed = AtSpeedCSR(core.atspeed)
-        self.info = InfoCSR(entry.clock_hz, achieved_clock(slot), fb_size, flags)
+        self.info = InfoCSR(entry.clock_hz, achieved_clock(slot), fb_size, flags, atspeed_clocks)
 
 
 __all__ = [

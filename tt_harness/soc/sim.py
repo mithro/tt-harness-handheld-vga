@@ -10,7 +10,9 @@ bench drives the project clock), compiles the firmware (`firmware/`, in the ROM:
 project clock at `clock_hz` of `demo.json` (not at all for 0), decodes the UART at 115200 baud
 and streams the bytes; `until` is called with the text so far (decoded as UTF-8, bad bytes
 replaced) after every chunk and the simulation stops as soon as it returns True, or after
-`max_cycles` system cycles.
+`max_cycles` system cycles. `start` builds the same and returns a running `Session` instead:
+bytes written to it go to the SoC's UART input (serial_rx, 8N1 at the same baud), so a test
+can talk to the firmware's console (`tt_harness.host.demo_console.Console`).
 
 LiteX's own simulation build (`SimPlatform.build`) is not used: its C++ modules need
 libevent and json-c, and its UART is a stream model, not the serial line.
@@ -37,6 +39,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
 from litex.build.generic_platform import Pins, Subsignal
 from litex.build.io import CRG
@@ -61,6 +64,7 @@ _IO = (
     ("sys_rst", 0, Pins(1)),
     ("serial", 0, Subsignal("tx", Pins(1)), Subsignal("rx", Pins(1))),
     ("project_clk", 0, Pins(1)),
+    ("project_clk_enable", 0, Pins(1)),
 )
 
 
@@ -94,12 +98,14 @@ def plain(text: str) -> str:
 
 
 def platform() -> SimPlatform:
-    """The LiteX simulation platform: `sys_clk`, `sys_rst`, `serial`, `project_clk`."""
+    """The LiteX simulation platform: `sys_clk`, `sys_rst`, `serial`, `project_clk` and
+    `project_clk_enable` (an output: the slot's clock enable, which gates the bench's clock)."""
     return SimPlatform("SIM", list(_IO))
 
 
-def build_soc(sources: Sources, demo_json: bytes):
-    """`HarnessSoC` for `sources`' project on the simulation platform, with its CRG."""
+def build_soc(sources: Sources, demo_json: bytes, atspeed_clocks: int):
+    """`HarnessSoC` for `sources`' project on the simulation platform, with its CRG;
+    `atspeed_clocks` is N of the firmware's boot at-speed check."""
     project = sources.project
     entry = core.demo_entry(demo_json, project.shuttle)
     if project.address is not None and entry.address != project.address:
@@ -119,9 +125,15 @@ def build_soc(sources: Sources, demo_json: bytes):
         with_readback=True,
         pmods=project.pmods,
         reference_ui_in=project.ui_in,
+        atspeed_clocks=atspeed_clocks,
     )
     soc.crg = CRG(plat.request("sys_clk"), rst=plat.request("sys_rst"))
-    soc.comb += ClockSignal("project").eq(plat.request("project_clk"))
+    soc.comb += [
+        ClockSignal("project").eq(plat.request("project_clk")),
+        # The bench gates its project clock with the slot's registered clock enable, through
+        # a model of ProjectClock's CE synchroniser and BUFGCE (soc_main.cpp).
+        plat.request("project_clk_enable").eq(slot.clock_enable_x),
+    ]
     return soc
 
 
@@ -152,37 +164,89 @@ def _generate(
     return gateware
 
 
-def run(
+class Session:
+    """A running simulation: `write` sends bytes to the SoC's UART (serial_rx), `read`
+    returns what it sent (serial_tx). `Transport` of `tt_harness.host.demo_console`."""
+
+    def __init__(self, proc: subprocess.Popen, uart, host_w: int, project: str, log: Path):
+        self.proc = proc
+        self._uart = uart
+        self._host_w = host_w
+        self.project = project
+        self.log = log
+        self.received = bytearray()
+
+    def write(self, data: bytes) -> None:
+        if self._host_w < 0:
+            raise EOFError("the UART input is closed")
+        view = memoryview(data)
+        while view:
+            try:
+                n = os.write(self._host_w, view)
+            except BrokenPipeError as e:
+                raise EOFError(f"the simulation has ended (log: {self.log})") from e
+            view = view[n:]
+
+    def close_input(self) -> None:
+        """The UART input's end of file: serial_rx stays idle from now on."""
+        if self._host_w >= 0:
+            os.close(self._host_w)
+            self._host_w = -1
+
+    def read(self, timeout_s: float) -> bytes:
+        ready, _, _ = select.select([self._uart], [], [], max(timeout_s, 0))
+        if not ready:
+            return b""
+        chunk = os.read(self._uart.fileno(), 4096)
+        if not chunk:
+            self.proc.wait()
+            raise EOFError(
+                f"the simulation ended with status {self.proc.returncode} (log: {self.log})"
+            )
+        self.received += chunk
+        return chunk
+
+    def close(self, uart_file: Path | None = None) -> None:
+        """Stop the simulation (if it still runs) and release its pipes."""
+        self.close_input()
+        try:
+            if self.proc.poll() is None:
+                verilate.kill_group(self.proc)
+            self.proc.wait()
+        finally:
+            self._uart.close()
+            if uart_file is not None:
+                uart_file.write_bytes(bytes(self.received))
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def start(
     sources: Sources,
     demo_json: bytes,
-    until: Callable[[str], bool],
+    atspeed_clocks: int,
     max_cycles: int,
     *,
     out_dir: Path | None = None,
-    timeout_s: float = RUN_TIMEOUT_S,
     fb_probes: Sequence[int] = (),
     boot_demo_json: bytes | None = None,
-) -> SimResult:
-    """Simulate the SoC with `sources`' project; see the module docstring.
-
-    `fb_probes`: the
-    framebuffer pixels (`y * width + x`) the firmware reports in its `fb` console lines.
-    `boot_demo_json`, for tests of the firmware's check at boot: the bytes embedded in the
-    firmware instead of `demo_json` (which the build still validates).
-
-    Raises `SimError` if the build fails, the harness reports an error, or the run takes
-    longer than `timeout_s` of wall time without `until` or the cycle limit ending it.
-    """
+    reboot_at_cycle: int | None = None,
+) -> Session:
+    """Build the simulation as `run` does and start it; the caller talks to it over the
+    returned `Session` and must `close` it (a `with` block does)."""
     if out_dir is None:
         out_dir = tools.REPO / "build" / "soc-sim" / sources.project.macro
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     log = out_dir / "sim.log"
-    uart_file = out_dir / "uart.bin"
-    for stale in (log, uart_file):
+    for stale in (log, out_dir / "uart.bin"):
         stale.unlink(missing_ok=True)
 
-    soc = build_soc(sources, demo_json)
+    soc = build_soc(sources, demo_json, atspeed_clocks)
     gateware = _generate(
         soc,
         out_dir / "litex",
@@ -208,53 +272,105 @@ def run(
         "--max-cycles",
         str(max_cycles),
     ]
-    received = bytearray()
-    reached = False
-    # The UART bytes come on a pipe of their own: Verilator prints its messages on stdout.
+    # The UART bytes come on pipes of their own: Verilator prints its messages on stdout.
     uart_r, uart_w = os.pipe()
-    cmd += ["--uart-fd", str(uart_w)]
-    with log.open("a") as err, os.fdopen(uart_r, "rb", buffering=0) as uart:
-        err.write("$ " + " ".join(cmd) + "\n")
-        err.flush()
-        try:
+    host_r, host_w = os.pipe()
+    cmd += ["--uart-fd", str(uart_w), "--uart-in-fd", str(host_r)]
+    if reboot_at_cycle is not None:
+        cmd += ["--reboot-cycle", str(reboot_at_cycle)]
+    uart = os.fdopen(uart_r, "rb", buffering=0)
+    try:
+        with log.open("a") as err:
+            err.write("$ " + " ".join(cmd) + "\n")
+            err.flush()
             proc = subprocess.Popen(
                 cmd,
                 cwd=gateware,
                 stdout=err,
                 stderr=err,
-                pass_fds=(uart_w,),
+                pass_fds=(uart_w, host_r),
                 env=dict(os.environ, TMPDIR=str(verilate.scratch_dir())),
                 start_new_session=True,
             )
-        finally:
-            os.close(uart_w)
-        deadline = time.monotonic() + timeout_s
-        timed_out = False
-        try:
-            while True:
-                left = deadline - time.monotonic()
-                ready, _, _ = select.select([uart], [], [], max(left, 0))
-                if not ready:
-                    timed_out = True
-                    break
-                chunk = os.read(uart.fileno(), 4096)
-                if not chunk:
-                    break
-                received += chunk
-                if until(received.decode("utf-8", errors="replace")):
-                    reached = True
-                    break
-        finally:
-            if proc.poll() is None:
-                verilate.kill_group(proc)
-            proc.wait()
-    uart_file.write_bytes(bytes(received))
+    except BaseException:
+        uart.close()
+        os.close(host_w)
+        raise
+    finally:
+        os.close(uart_w)
+        os.close(host_r)
+    return Session(proc, uart, host_w, sources.project.id, log)
+
+
+def run(
+    sources: Sources,
+    demo_json: bytes,
+    atspeed_clocks: int,
+    until: Callable[[str], bool],
+    max_cycles: int,
+    *,
+    out_dir: Path | None = None,
+    timeout_s: float = RUN_TIMEOUT_S,
+    fb_probes: Sequence[int] = (),
+    boot_demo_json: bytes | None = None,
+    reboot_at_cycle: int | None = None,
+) -> SimResult:
+    """Simulate the SoC with `sources`' project; see the module docstring.
+
+    `fb_probes`: the
+    framebuffer pixels (`y * width + x`) the firmware reports in its `fb` console lines.
+    `boot_demo_json`, for tests of the firmware's check at boot: the bytes embedded in the
+    firmware instead of `demo_json` (which the build still validates). Nothing is sent to
+    the SoC's UART: serial_rx stays idle. `reboot_at_cycle`: a soft reboot, the SoC's reset
+    asserted again for 16 system cycles from that system cycle (registers without a reset
+    and the memories keep their contents, as with LiteX's `ctrl` reset on a board).
+
+    Raises `SimError` if the build fails, the harness reports an error, or the run takes
+    longer than `timeout_s` of wall time without `until` or the cycle limit ending it.
+    """
+    session = start(
+        sources,
+        demo_json,
+        atspeed_clocks,
+        max_cycles,
+        out_dir=out_dir,
+        fb_probes=fb_probes,
+        boot_demo_json=boot_demo_json,
+        reboot_at_cycle=reboot_at_cycle,
+    )
+    session.close_input()
+    reached = False
+    deadline = time.monotonic() + timeout_s
+    timed_out = False
+    ended = False
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            try:
+                chunk = session.read(left)
+            except EOFError:
+                ended = True
+                break
+            if not chunk:
+                timed_out = True
+                break
+            if until(session.received.decode("utf-8", errors="replace")):
+                reached = True
+                break
+    finally:
+        session.close(session.log.parent / "uart.bin")
+    received = bytes(session.received)
     if timed_out:
-        raise SimError(f"{sources.project.id}: no end after {timeout_s} s of wall time", log)
-    if not reached and proc.returncode != EXIT_CYCLE_LIMIT:
         raise SimError(
-            f"{sources.project.id}: the simulation ended with status {proc.returncode} "
-            f"after {len(received)} UART bytes",
-            log,
+            f"{sources.project.id}: no end after {timeout_s} s of wall time", session.log
         )
-    return SimResult(bytes(received), reached, log)
+    if not reached and (not ended or session.proc.returncode != EXIT_CYCLE_LIMIT):
+        raise SimError(
+            f"{sources.project.id}: the simulation ended with status {session.proc.returncode} "
+            f"after {len(received)} UART bytes",
+            session.log,
+        )
+    return SimResult(received, reached, session.log)

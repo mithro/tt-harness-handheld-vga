@@ -62,10 +62,12 @@ builds use it the same way. At boot it
 2. checks the embedded `demo.json` ([`demo_parse.c`](../firmware/demo_parse.c), the messages of
    [`tt_harness/demo/validate.py`](../tt_harness/demo/validate.py) byte for byte) and the
    build's own conditions (one project; its `clock_hz` is the slot's);
-3. runs it with the demo board's runner ([`runner.c`](../firmware/runner.c),
+3. runs the boot at-speed check ("The boot at-speed check" below), then puts the slot back in
+   reset with its clock stopped;
+4. runs it with the demo board's runner ([`runner.c`](../firmware/runner.c),
    [`docs/demo-runner.md`](demo-runner.md)): the selection writes `ena`, the clock and `ui_in`
    (and the first steps), then `rst_n` is released once;
-4. reports the clock, classifies the VGA mode from the measured counters once `locked`
+5. reports the clock, classifies the VGA mode from the measured counters once `locked`
    ([`vga_mode.c`](../firmware/vga_mode.c), the C form of `vga.classify`) and programs the
    capture with it.
 
@@ -80,6 +82,7 @@ builds use it the same way. At boot it
 | `main_ram` | 32 KiB | the parsed demo |
 | `main_ram` | 32 KiB | the parser's JSON tokens |
 | `main_ram` | 32 KiB | the console ring |
+| `main_ram` | 32 KiB | the command line |
 | `sram` | 8 KiB | the stack |
 
 ### Console
@@ -106,6 +109,19 @@ milliseconds since boot.
 | --- | --- |
 | `projects` | number of projects |
 | `steps` | number of steps in all projects |
+
+#### `atspeed`
+
+The boot at-speed check, after `demo ok`.
+
+| Field | Value |
+| --- | --- |
+| `t_ms` | when it ended |
+| `clocks` | `info_atspeed_clocks` |
+| `status` | `ok` or `not_run` |
+| `crc` | `atspeed_crc` as `0xXXXXXXXX` (only with `ok`) |
+
+With `not_run` an `error msg=` line follows with the reason.
 
 #### `demo error`
 
@@ -139,11 +155,11 @@ One line, once the project is held off (see "The error pattern"):
 
 | Field | Value |
 | --- | --- |
-| `sevenseg_error` | `sevenseg_error` read back, decimal |
+| `sevenseg_error` | `sevenseg_error` read back in decimal |
 | `ena` | `slot_ena` read back |
 | `rst_n` | `slot_rst_n` read back |
 | `clock_enable` | `slot_clock_enable` read back |
-| `ui_in` | `slot_ui_in` read back, decimal |
+| `ui_in` | `slot_ui_in` read back in decimal |
 
 #### `state`, the selection
 
@@ -163,7 +179,7 @@ One field after `t_ms`, the value the runner wrote:
 | `ena` | `1` |
 | `clock_hz` | the requested clock |
 | `ui_in` | decimal |
-| `gamepad` | the report word: `0x` and six hex digits |
+| `gamepad` | the report word as `0xXXXXXX` |
 | `rst_n` | the level |
 
 #### `state`, the release after the selection
@@ -223,8 +239,177 @@ no known mode) or `no_signal`. The fields present for each:
   hold still for a few reads is skipped until the next pass.
 - `fb` lines are printed every 20 ms, and only in builds given framebuffer probes
   (`sim.run(fb_probes=...)`).
+- An `fb` line starts `fb t_ms=`; the answer to the `fb` command is a binary block ("Console commands").
 - The `state` lines are the runner's writes in its order; the `gamepad` word is player 1 in
   bits 23..12 and player 2 in bits 11..0 (`0xfff` absent), as `gamepad_buttons`.
+
+### Console commands
+
+The host sends one command per line, printable ASCII, at most 39 bytes (`COMMAND_MAX`), ended by a newline (a
+carriage return is ignored). The firmware ([`main.c`](../firmware/main.c), "console
+commands") answers in order:
+
+1. the echo, `> ` and the command;
+2. the answer lines, or for `fb` the block;
+3. `ok`, or one `error msg=` line (escaped as above) for a refused command.
+
+Nothing else is printed between the echo and the last line: the runner and the reports wait
+while a command runs. The firmware's own lines come only before the echo or after the last
+line. The host side is
+[`tt_harness/host/demo_console.py`](../tt_harness/host/demo_console.py) (`Console`).
+
+| Command | Answer | Held off |
+| --- | --- | --- |
+| `atspeed N` | one `atspeed` line | refused |
+| `mode` | one `mode` line | answered |
+| `fb` | the block | answered |
+| `seg` | one `seg` line | answered |
+| `state` | one `state` line with all fields | answered |
+| `press 0xWWWWWW MS` | one `press` line | refused |
+
+"Held off" is the firmware after it refused `demo.json` (see "The error pattern"): it goes on
+answering commands. `press` gets `error msg=the project is held off: demo.json was refused`
+and `atspeed` gets `error msg=no at-speed check: demo.json was refused`.
+
+#### `atspeed N`
+
+`N` is decimal, 1 to 4294967295 project clocks. The answer is the stored result of the boot
+at-speed check; nothing runs.
+
+| Case | Answer |
+| --- | --- |
+| `N` is `info_atspeed_clocks` | one `atspeed` line |
+| another `N` | `error` |
+| the boot check did not run | `error` with its reason |
+
+| Field | Value |
+| --- | --- |
+| `clocks` | `N` |
+| `crc` | `atspeed_crc` as `0xXXXXXXXX` |
+
+#### The boot at-speed check
+
+The check runs once, before the runner starts, on the design held in reset since
+configuration ([`main.c`](../firmware/main.c), `boot_atspeed`):
+
+1. `slot_status.released` 1 (a soft reboot): no check;
+2. `slot_clock_enable` 1, then a wait for `slot_status.clock_running` (at most 100 ms);
+3. `atspeed_clocks` = `info_atspeed_clocks`, then `atspeed_control.start` with
+   `atspeed_control.hold`, while `slot_rst_n` is still 0;
+4. a wait for `atspeed_status.armed` (at most 10 ms): the check now holds the design's
+   reset;
+5. `slot_rst_n` 1, which the slot delivers to the check;
+6. a wait for `atspeed_status.done`, at most `N * 1000 / clock_hz + ATSPEED_MARGIN_MS` ms
+   (`ATSPEED_MARGIN_MS` is 100, from
+   [`tt_harness/soc/limits.py`](../tt_harness/soc/limits.py)); past that,
+   `atspeed_control.abort`;
+7. `slot_rst_n` 0 and `slot_clock_enable` 0;
+8. the `atspeed` line.
+
+What the held start guarantees ([`atspeed.py`](../tt_harness/core/atspeed.py), "A held
+start"):
+
+| Clocks | `rst_n` | `ena` |
+| --- | --- | --- |
+| from step 2 to window clock 0 | 0 | 0 |
+| window clocks 0 to 9 | 0 | 1 |
+| window clock 10 on | 1 | 1 |
+
+No clock before window clock 0 has `rst_n` 1
+([`tests/test_atspeed.py`](../tests/test_atspeed.py),
+`test_a_held_check_owns_the_design_s_first_release`). The design is clocked in reset from
+step 2, which the reference's power-up is not. A register that reset does not set and that
+changes while the design is in reset can therefore still differ from the reference.
+
+A second check would start from what the design did in the first. So another check needs a
+new configuration (load the bitstream again). A soft reboot keeps `slot_status.released`
+and runs none.
+
+| Case | `status` | Reason |
+| --- | --- | --- |
+| `clock_hz` 0 | `not_run` | the project clock is stopped |
+| `demo.json` refused | none | no `atspeed` line |
+| `slot_status.released` 1 | `not_run` | the project has run since configuration |
+| time limit over `DEMO_MAX_MS` | `not_run` | the limit does not fit |
+| no running clock in 100 ms | `not_run` | the clock did not start |
+| not `armed` in 10 ms | `not_run` | the check did not take the reset over |
+| not done in its time limit | `not_run` | it did not finish |
+
+`N` is the reference's `clocks`: `build-demo` loads the reference and builds it into
+`info_atspeed_clocks`, and the build refuses an `N` whose time limit does not fit.
+
+#### `mode`
+
+The last `mode` line the firmware printed, again, with its own `t_ms`. Before the first one:
+
+| Field | Value |
+| --- | --- |
+| `t_ms` | now |
+| `status` | `pending` |
+
+#### `fb`
+
+The framebuffer as one binary block, all numbers little-endian, then `ok`:
+
+| Offset | Bytes | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | magic | `TTFB` |
+| 4 | 1 | version | 1 |
+| 5 | 2 | width | `info_fb_width` |
+| 7 | 2 | height | `info_fb_height` |
+| 9 | 4 | length | width × height |
+| 13 | length | pixels | `vga_readback_data` from address 0 up |
+| 13 + length | 4 | CRC-32 | zlib CRC-32 of offsets 4 to 13 + length − 1 |
+
+With the project clock running and a signal, the firmware first waits for two changes of
+`vga_frames` (at most 200 ms, else `error`), then clears `slot_clock_enable` while it sends,
+and sets it back before `ok`. A 320 × 240 block takes about 6.7 s at 115200 baud.
+
+[`tt_harness/host/readback.py`](../tt_harness/host/readback.py) decodes the block; a block
+cut short or with a bad CRC is a `BlockError`.
+
+#### `seg`
+
+| Field | Value |
+| --- | --- |
+| `a` | `sevenseg_duty` byte 0 |
+| `b` | `sevenseg_duty` byte 1 |
+| `c` | `sevenseg_duty` byte 2 |
+| `d` | `sevenseg_duty` byte 3 |
+| `e` | `sevenseg_duty` byte 4 |
+| `f` | `sevenseg_duty` byte 5 |
+| `g` | `sevenseg_duty` byte 6 |
+| `dp` | `sevenseg_duty` byte 7 |
+| `sevenseg_error` | `sevenseg_error` in decimal |
+
+#### `state`
+
+| Field | Value |
+| --- | --- |
+| `t_ms` | now |
+| `ena` | `slot_ena` |
+| `rst_n` | `slot_rst_n` |
+| `clock_enable` | `slot_clock_enable` |
+| `ui_in` | `slot_ui_in` in decimal |
+| `gamepad_enable` | `gamepad_enable` |
+| `gamepad` | `gamepad_buttons` as `0xXXXXXX` |
+| `locked` | `slot_status.locked` |
+| `running` | `slot_status.clock_running` |
+
+#### `press 0xWWWWWW MS`
+
+`0xWWWWWW` is the 24-bit gamepad word (one to six hex digits), `MS` 1 to 2147483647. Refused
+for a project without the gamepad Pmod (`info_pmods.gamepad`). The firmware writes
+`gamepad_buttons` and sets `gamepad_enable`; at `until_ms` the main loop writes back the
+runner's last report if it has sent one, else the buttons and enable as they were, and prints
+`state t_ms=<until_ms> gamepad=0x... source=press`. A runner `gamepad` step during the press
+overwrites it.
+
+| Field | Value |
+| --- | --- |
+| `gamepad` | the word as `0xXXXXXX` |
+| `ms` | `MS` |
+| `until_ms` | the time of the release |
 
 ### The error pattern
 
@@ -235,9 +420,20 @@ nothing written to `slot_ui_in`, so the project's inputs stay at their reset val
 side shows; the pattern never reaches the project. `sevenseg_error` is 0 while there is no
 error.
 
-| Constant | Value | Segments |
-| --- | --- | --- |
-| `SEVENSEG_ERROR_PATTERN` ([`main.c`](../firmware/main.c)) | `0x79` | `E`: a, d, e, f, g |
+| Constant | Source | Value | Shows |
+| --- | --- | --- | --- |
+| `SEVENSEG_ERROR_PATTERN` | [`main.c`](../firmware/main.c) | `0x79` | `E` |
+
+| Segment | Lit in `E` |
+| --- | --- |
+| a | yes |
+| b | no |
+| c | no |
+| d | yes |
+| e | yes |
+| f | yes |
+| g | yes |
+| dp | no |
 
 <!-- BEGIN GENERATED CSR MAP (uv run python -m tt_harness.soc.registers) -->
 
@@ -287,7 +483,7 @@ Generated from `tt_harness.soc.registers.reference_soc()`. Addresses are byte ad
 | `slot_rst_n` | `0xf0008004` | 1 | 1 | read-write | `0x0` |
 | `slot_ui_in` | `0xf0008008` | 1 | 8 | read-write | `0x0` |
 | `slot_clock_enable` | `0xf000800c` | 1 | 1 | read-write | `0x0` |
-| `slot_status` | `0xf0008010` | 1 | 2 | read-only | - |
+| `slot_status` | `0xf0008010` | 1 | 3 | read-only | - |
 
 #### `slot_ena`
 
@@ -307,15 +503,17 @@ The project's `ui_in`. A level. Bits 6:4 come from the gamepad emulator instead 
 
 #### `slot_status`
 
-Project clock status.
+Project clock and reset status.
 
 | Field | Bits | Access | Reset |
 |---|---|---|---|
 | `locked` | 0 | read-only | - |
 | `clock_running` | 1 | read-only | - |
+| `released` | 2 | read-only | - |
 
 - `locked`: The MMCM is locked.
 - `clock_running`: The project clock has been seen running in the last 512 system clocks (reads 1 for a clock of 1 MHz and up; flickers below about 0.39 MHz).
+- `released`: `rst_n` has been written 1 since configuration; a soft reboot keeps it.
 
 ### `gamepad`
 
@@ -489,8 +687,8 @@ The harness's error display: a seven-segment pattern, bit i the segment of `uo_o
 | Register | Address | Words | Bits | Access | Reset |
 |---|---|---|---|---|---|
 | `atspeed_clocks` | `0xf000a000` | 1 | 32 | read-write | `0x0` |
-| `atspeed_control` | `0xf000a004` | 1 | 2 | read-write | `0x0` |
-| `atspeed_status` | `0xf000a008` | 1 | 2 | read-only | - |
+| `atspeed_control` | `0xf000a004` | 1 | 3 | read-write | `0x0` |
+| `atspeed_status` | `0xf000a008` | 1 | 3 | read-only | - |
 | `atspeed_crc` | `0xf000a00c` | 1 | 32 | read-only | - |
 
 #### `atspeed_clocks`
@@ -505,9 +703,11 @@ At-speed check commands.
 |---|---|---|---|
 | `start` | 0 | write: pulse | `0x0` |
 | `abort` | 1 | write: pulse | `0x0` |
+| `hold` | 2 | read-write | `0x0` |
 
 - `start`: Start a check of `clocks`; cancels any earlier one.
 - `abort`: Abort the check; wins over a start in the same write.
+- `hold`: Sampled with `start`: the check holds the design in reset until `slot_rst_n` is released, then releases it inside the window.
 
 #### `atspeed_status`
 
@@ -517,9 +717,11 @@ At-speed check state.
 |---|---|---|---|
 | `busy` | 0 | read-only | - |
 | `done` | 1 | read-only | - |
+| `armed` | 2 | read-only | - |
 
 - `busy`: A start was given and has not finished.
 - `done`: The most recent start finished: `crc` is valid.
+- `armed`: The most recent start has begun; with `hold`, the check holds the design's reset and `slot_rst_n` may be released.
 
 #### `atspeed_crc`
 
@@ -535,6 +737,7 @@ zlib CRC-32 of the first N bytes of `uo_out` from the first reset clock, valid w
 | `info_fb_width` | `0xf000a810` | 1 | 16 | read-only | - |
 | `info_fb_height` | `0xf000a814` | 1 | 16 | read-only | - |
 | `info_pmods` | `0xf000a818` | 1 | 7 | read-only | - |
+| `info_atspeed_clocks` | `0xf000a81c` | 1 | 32 | read-only | - |
 
 #### `info_clock_hz`
 
@@ -577,6 +780,10 @@ The project's declared Pmods.
 - `qspi_pmod`: The project declares the `qspi-pmod` Pmod.
 - `uart_pmod`: The project declares the `uart-pmod` Pmod.
 - `uart_usb`: The project declares the `uart-usb` Pmod.
+
+#### `info_atspeed_clocks`
+
+N of the boot at-speed check: the reference's clock count.
 
 ### CSR memories
 

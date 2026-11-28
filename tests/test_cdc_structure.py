@@ -44,7 +44,7 @@ class _Top(Module):
     def ports(self) -> dict:
         s, c = self.slot, self.check
         sys_ports = (s.ena, s.rst_n, s.ui_in, s.gamepad_enable, s.gamepad_buttons, s.clock_enable)
-        out = dict.fromkeys((*sys_ports, c.start, c.abort, c.clocks), "sys")
+        out = dict.fromkeys((*sys_ports, c.start, c.abort, c.hold, c.clocks), "sys")
         out[self.clk_in] = "clock"
         out[s.clock.reset] = "sys"  # `ProjectClock.reset` (the MMCM's RST): a port of the slot
         return out

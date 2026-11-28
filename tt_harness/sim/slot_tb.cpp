@@ -11,12 +11,16 @@
 //
 // Commands, one per line (answers on standard output):
 //
-//     set NAME HEX     NAME one of rst_n ena ui_in clocks gamepad_enable clock_enable
+//     set NAME HEX     NAME one of rst_n ena ui_in clocks gamepad_enable clock_enable hold
 //     proj 0|1         the project clock runs (1) or is stopped low (0)
 //     run PS           advance PS picoseconds
 //     pulse_start      start high for exactly one sys rising edge, from now
 //     wait_done PS     run until `done` (at most PS picoseconds); prints "done T crc busy"
+//     wait_armed PS    run until `armed` (at most PS picoseconds); prints "armed T"
 //     show             prints "busy done crc rst_n_pin locked clock_running time"
+//     seen             prints what the design saw at every project rising edge since
+//                      time 0, run-length coded: "RE:COUNT ..." with R the rst_n pin and
+//                      E the ena pin just before the edge (the values its flops sample)
 //
 // Exit status: 0 end of script; 2 bad command.
 
@@ -41,8 +45,31 @@ struct Clocks {
     uint64_t now = 0;
 };
 
+// Run-length record of (rst_n pin, ena pin) at each project rising edge.
+struct Seen {
+    std::string out;
+    int last = -1;
+    uint64_t count = 0;
+    void add(int v) {
+        if (v == last) {
+            count++;
+            return;
+        }
+        flush();
+        last = v;
+        count = 1;
+    }
+    void flush() {
+        if (last < 0) return;
+        out += std::to_string(last >> 1) + std::to_string(last & 1) + ":" +
+               std::to_string(count) + " ";
+    }
+};
+Seen seen;
+
 // Advance to `target` ps, applying every clock toggle on the way.
-void advance(Vtop& top, Clocks& c, uint64_t target, bool stop_on_done = false) {
+// stop_on: 0 never, 1 at `done`, 2 at `armed`.
+void advance(Vtop& top, Clocks& c, uint64_t target, int stop_on = 0) {
     for (;;) {
         const uint64_t t_proj = c.proj_run ? c.next_proj : UINT64_MAX;
         const uint64_t t = c.next_sys < t_proj ? c.next_sys : t_proj;
@@ -53,11 +80,13 @@ void advance(Vtop& top, Clocks& c, uint64_t target, bool stop_on_done = false) {
             c.next_sys += c.sys_half;
         }
         if (c.proj_run && c.next_proj == t) {
+            if (!top.project_clk) seen.add(top.pin_rst_n << 1 | top.pin_ena);
             top.project_clk = !top.project_clk;
             c.next_proj += c.proj_half;
         }
         top.eval();
-        if (stop_on_done && top.done) return;
+        if (stop_on == 1 && top.done) return;
+        if (stop_on == 2 && top.armed) return;
     }
     c.now = target;
 }
@@ -91,6 +120,7 @@ int main(int argc, char** argv) {
     top->gamepad_enable = 0;
     top->clock_enable = 1;
     top->start = 0;
+    top->hold = 0;
     top->eval();
     advance(*top, c, 4 * sys_ps);
     top->sys_rst = 0;
@@ -111,6 +141,7 @@ int main(int argc, char** argv) {
             else if (name == "clocks") top->clocks = v;
             else if (name == "gamepad_enable") top->gamepad_enable = v;
             else if (name == "clock_enable") top->clock_enable = v;
+            else if (name == "hold") top->hold = v;
             else { std::fprintf(stderr, "slot_tb: bad name %s\n", name.c_str()); return 2; }
             top->eval();
         } else if (cmd == "proj") {
@@ -141,10 +172,21 @@ int main(int argc, char** argv) {
             uint64_t ps = 0;
             in >> ps;
             const uint64_t t0 = c.now;
-            advance(*top, c, c.now + ps, true);
+            advance(*top, c, c.now + ps, 1);
             std::printf("%d %llu %08x %d\n", static_cast<int>(top->done),
                         static_cast<unsigned long long>(c.now - t0),
                         static_cast<unsigned>(top->crc), static_cast<int>(top->busy));
+        } else if (cmd == "wait_armed") {
+            uint64_t ps = 0;
+            in >> ps;
+            const uint64_t t0 = c.now;
+            advance(*top, c, c.now + ps, 2);
+            std::printf("%d %llu\n", static_cast<int>(top->armed),
+                        static_cast<unsigned long long>(c.now - t0));
+        } else if (cmd == "seen") {
+            Seen copy = seen;
+            copy.flush();
+            std::printf("%s\n", copy.out.c_str());
         } else if (cmd == "show") {
             std::printf("%d %d %08x %d %d %d %llu\n", static_cast<int>(top->busy),
                         static_cast<int>(top->done), static_cast<unsigned>(top->crc),

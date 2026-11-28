@@ -423,7 +423,88 @@ def _fake_flow(monkeypatch: pytest.MonkeyPatch, toolchain: str, report: str) -> 
     # The pre-screen needs Yosys; these tests are about the gate only.
     screen = prescreen.Prescreen(0, 0, 0, False, Path("prescreen.log"))
     monkeypatch.setattr(build.prescreen, "check", lambda sources, out_dir=None: screen)
+    monkeypatch.setattr(build, "tool_versions", lambda toolchain: FAKE_TOOLS[toolchain])
     return calls
+
+
+FAKE_TOOLS = {
+    "openxc7": {"yosys": "Yosys 0.0 (fake)", "nextpnr-xilinx": "nextpnr-xilinx (fake)"},
+    "vivado": {"vivado": "vivado v0.0 (fake)", "vivado_sw_build": "SW Build 0 (fake)"},
+}
+
+
+def test_the_flow_hash_follows_every_harness_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "pkg"
+    (root / "sub" / "__pycache__").mkdir(parents=True)
+    (root / "a.py").write_text("A = 1\n")
+    (root / "sub" / "b.tcl").write_text("puts b\n")
+    (root / "sub" / "__pycache__" / "b.cpython-314.pyc").write_bytes(b"cache")
+    monkeypatch.setattr(build, "FLOW_ROOT", root)
+    first = build.flow_sha256()
+    assert re.fullmatch(r"[0-9a-f]{64}", first)
+    (root / "sub" / "__pycache__" / "b.cpython-314.pyc").write_bytes(b"other cache")
+    assert build.flow_sha256() == first, "a Python cache is not a flow source"
+    (root / "sub" / "b.tcl").write_text("puts c\n")
+    changed = build.flow_sha256()
+    assert changed != first
+    (root / "sub" / "b.tcl").rename(root / "sub" / "c.tcl")
+    assert build.flow_sha256() not in (first, changed), "a renamed file is another flow"
+    (root / "d.py").write_text("")
+    assert len({first, changed, build.flow_sha256()}) == 3
+
+
+def test_the_real_flow_hash_covers_the_package() -> None:
+    assert build.FLOW_ROOT == Path(build.__file__).resolve().parent
+    assert build.flow_sha256() == build.flow_sha256()
+
+
+@pytest.mark.parametrize("toolchain", build.TOOLCHAINS)
+def test_tool_versions_are_the_tools_own_words(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toolchain: str
+) -> None:
+    # Fake tools that print a version banner; Vivado's settings script puts its fake on PATH.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    banners = {
+        "yosys": "Yosys 9.9 (git sha1 abc)\n",
+        "nextpnr-xilinx": "nextpnr-xilinx -- Next Generation Place and Route (Version 9.9)\n",
+        "vivado": "vivado v2099.1 (64-bit)\nTool Version Limit: 2099.11\nSW Build 42 on today\n",
+    }
+    for name, text in banners.items():
+        tool = bin_dir / name
+        tool.write_text(f"#!/bin/sh\nprintf '%s' '{text}'\n")
+        tool.chmod(0o755)
+    settings = tmp_path / "settings64.sh"
+    settings.write_text(f'PATH="{bin_dir}:$PATH"\n')
+    monkeypatch.setattr(build.tools, "find", lambda name: bin_dir / name)
+    monkeypatch.setattr(build.tools, "vivado_settings", lambda: settings)
+    want = {
+        "openxc7": {
+            "yosys": "Yosys 9.9 (git sha1 abc)",
+            "nextpnr-xilinx": "nextpnr-xilinx -- Next Generation Place and Route (Version 9.9)",
+        },
+        "vivado": {"vivado": "vivado v2099.1 (64-bit)", "vivado_sw_build": "SW Build 42 on today"},
+    }
+    assert build.tool_versions(toolchain) == want[toolchain]
+
+
+def test_python_packages_are_the_installed_gateware_generators() -> None:
+    from importlib import metadata
+
+    got = build.python_packages()
+    assert set(got) == {"migen", "litex", "litex-boards"}
+    assert got == {name: metadata.version(name) for name in got}
+
+
+def test_tool_versions_need_the_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(build.tools, "find", lambda name: None)
+    monkeypatch.setattr(build.tools, "vivado_settings", lambda: None)
+    with pytest.raises(FileNotFoundError, match="yosys"):
+        build.tool_versions("openxc7")
+    with pytest.raises(FileNotFoundError, match="Vivado"):
+        build.tool_versions("vivado")
 
 
 @pytest.mark.parametrize("toolchain, report", [("openxc7", NEXTPNR_PASS), ("vivado", VIVADO_PASS)])
@@ -508,6 +589,9 @@ def test_build_compare_writes_its_record_on_success(
         "baud": 500_000,
         "settle": build.SETTLE,
         "tt_harness_version": __version__,
+        "flow_sha256": build.flow_sha256(),
+        "tool_versions": FAKE_TOOLS["openxc7"],
+        "python_packages": build.python_packages(),
         "inputs": {"src/tt_um_test_counter.v": hashlib.sha256(source.read_bytes()).hexdigest()},
         "source_rewrites": [],
         "warnings": ["a fetch warning"],
@@ -516,6 +600,22 @@ def test_build_compare_writes_its_record_on_success(
         "input_drivers": [list(d) for d in result.input_drivers],
         "bitstream_sha256": hashlib.sha256(result.bitstream.read_bytes()).hexdigest(),
     }
+
+
+def test_build_compare_leaves_no_bitstream_when_the_record_cannot_be_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_flow(monkeypatch, "openxc7", NEXTPNR_PASS)
+
+    def full_disk(out_dir, board, record):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(build, "write_record", full_disk)
+    s = _counter()
+    with pytest.raises(OSError, match="No space left"):
+        build.build_compare(s.project, s, "arty", "openxc7", tmp_path, clocks=100)
+    assert not list(tmp_path.glob("*.bit"))
+    assert not build.record_path(tmp_path, "arty").exists()
 
 
 def test_build_compare_leaves_no_record_after_a_timing_error(

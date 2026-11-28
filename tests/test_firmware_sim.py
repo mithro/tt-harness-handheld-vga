@@ -42,6 +42,7 @@ WHITE = vga.pack(3, 3, 3)
 GREEN = vga.pack(0, 3, 0)
 FB_WIDTH = sim.FB_SIZE[0]
 SEVENSEG_ERROR_PATTERN = 0x79  # "E": segments a, d, e, f, g (firmware/main.c)
+ATSPEED_CLOCKS = 100_000  # N of the boot at-speed check: about 4 ms at 25.175 MHz
 
 pytestmark = [
     pytest.mark.toolchain,
@@ -90,6 +91,7 @@ def test_sim_boots_runs_dvd_screensaver_and_reports_mode(tmp_path: Path) -> None
     result = sim.run(
         src,
         demo(project),
+        ATSPEED_CLOCKS,
         until=lambda text: any(
             ln.startswith("mode ") and "status=ok" in ln for ln in complete(text)
         ),
@@ -147,6 +149,7 @@ def test_sim_invalid_demo_is_loud_and_project_stays_disabled(tmp_path: Path) -> 
     result = sim.run(
         src,
         demo(project),  # the build validates this one
+        ATSPEED_CLOCKS,
         until=lambda text: any(ln.startswith("error display ") for ln in complete(text)),
         max_cycles=40_000_000,
         out_dir=tmp_path,
@@ -207,6 +210,7 @@ def test_sim_gamepad_step_reaches_the_design(tmp_path: Path) -> None:
     result = sim.run(
         src,
         demo(project, steps=steps),
+        ATSPEED_CLOCKS,
         until=until,
         max_cycles=60_000_000,
         out_dir=tmp_path,
@@ -261,6 +265,7 @@ def test_sim_with_clock_hz_0_nothing_waits_on_the_project_clock(tmp_path: Path) 
     result = sim.run(
         _counter(),
         demo_json,
+        ATSPEED_CLOCKS,
         until=until,
         max_cycles=10_000_000,  # 200 ms: nothing may wait for the project clock
         out_dir=tmp_path,
@@ -270,6 +275,14 @@ def test_sim_with_clock_hz_0_nothing_waits_on_the_project_clock(tmp_path: Path) 
     out = complete(result.text)
     assert out[0].startswith("boot project=tt00/tt_um_test_counter sys_hz=50000000 clock_hz=0 ")
     assert out[1] == "demo ok projects=1 steps=0"
+    # The boot at-speed check does not run, and says why.
+    assert out[2].startswith("atspeed t_ms=")
+    assert fields(out[2]) == {
+        "t_ms": fields(out[2])["t_ms"],
+        "clocks": str(ATSPEED_CLOCKS),
+        "status": "not_run",
+    }
+    assert out[3] == "error msg=no at-speed check: the project clock is stopped (clock_hz 0)"
     states = [ln.split(" ", 2)[2] for ln in out if ln.startswith("state ")]
     assert states == [
         "entry=0 address=1 subtile=0",
@@ -284,3 +297,40 @@ def test_sim_with_clock_hz_0_nothing_waits_on_the_project_clock(tmp_path: Path) 
     mode = [fields(ln) for ln in out if ln.startswith("mode ")]
     assert mode and all(m == {"t_ms": m["t_ms"], "status": "no_signal"} for m in mode)
     assert sum(ln.startswith("fb ") for ln in out) >= 5
+
+
+REBOOT_CYCLE = 5_000_000  # 100 ms at 50 MHz: after the first boot has released the design
+
+
+def test_sim_a_soft_reboot_does_not_check_a_design_that_has_run(tmp_path: Path) -> None:
+    """The SoC's reset again (a soft reboot) after the first boot: the firmware starts again,
+    finds `slot_status.released` set (a reset-less flag) and does not run the boot at-speed
+    check on a design that has run since configuration."""
+
+    def until(text: str) -> bool:
+        out = complete(text)
+        boots = [i for i, ln in enumerate(out) if ln.startswith("boot ")]
+        return len(boots) == 2 and any(ln.startswith("error msg=") for ln in out[boots[1] :])
+
+    result = sim.run(
+        _counter(),
+        counter_demo(),
+        ATSPEED_CLOCKS,
+        until=until,
+        max_cycles=20_000_000,
+        out_dir=tmp_path,
+        reboot_at_cycle=REBOOT_CYCLE,
+    )
+    assert result.reached_until, result.text[-3000:]
+    out = complete(result.text)
+    boots = [i for i, ln in enumerate(out) if ln.startswith("boot ")]
+    first, second = out[boots[0] : boots[1]], out[boots[1] :]
+    checks = [fields(ln) for ln in first if ln.startswith("atspeed ")]
+    assert len(checks) == 1 and checks[0]["status"] == "ok", first
+    assert "state t_ms=" in "\n".join(first) and any("source=enable" in ln for ln in first)
+    again = [i for i, ln in enumerate(second) if ln.startswith("atspeed ")]
+    assert len(again) == 1, second
+    assert fields(second[again[0]])["status"] == "not_run"
+    assert second[again[0] + 1] == (
+        "error msg=no at-speed check: project has run since configuration"
+    )
