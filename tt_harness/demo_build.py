@@ -43,6 +43,14 @@ The gates, each of which fails the build:
      from (`tt_harness.demo_netlist.netlist_crossings`). A block RAM's ports each belong to their own clock, so the
      framebuffer (written in `project`, read in `sys`) passes only as block RAM; as
      distributed RAM its read would be an unmarked path from `project`.
+   - The project family: a clock the project derives from its own flip-flop on `project`
+     (a root, `project_clkN`) is one family with `project`. A path between two clocks of
+     the family is not a crossing: it is timed as the compare build times its project
+     clocks (`tt_harness.project_clocks`; Vivado by the root's generated clock and its
+     bounds, nextpnr against one project period, half of it with a falling-edge user or a
+     root not of the `register` class). Every path between a clock of the family and `sys`
+     or `osc` is a crossing as above. A root must be signed off by
+     `project_clocks.classify`; any other clock source is an unconstrained domain.
 4. The project's inputs (`tt_harness.input_gate`): each a constant or the direct output of a
    flip-flop on the project clock (the BUFGCE output, reached from MMCME2_ADV.CLKOUT0).
 5. The part: LUT, FF and block RAM tiles within the XC7A35T's (`arty_demo.PART_LIMITS`,
