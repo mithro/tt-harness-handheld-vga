@@ -109,6 +109,26 @@ def test_the_openxc7_flow_calls_every_gate(tmp_path: Path, monkeypatch, achieved
     ]
 
 
+def test_nextpnr_runs_with_at_most_the_build_s_jobs_threads(tmp_path: Path, monkeypatch) -> None:
+    # nextpnr-xilinx 0.8.2 has no thread option; OpenMP takes one thread per CPU by default.
+    _no_tools(monkeypatch, tmp_path)
+    for name in ("check_part", "netlist_crossings", "parse_nextpnr"):
+        monkeypatch.setattr(demo_build, name, lambda *a, **k: {})
+    monkeypatch.setattr(demo_build, "gate_inputs", lambda *a, **k: ())
+    monkeypatch.setattr(demo_build, "check_netlist_crossings", lambda *a: {})
+    for name in ("yosys_drivers", "yosys_driver_clocks", "yosys_constant_clocks"):
+        monkeypatch.setattr(input_gate, name, lambda *a, **k: {})
+    runs = []
+    monkeypatch.setattr(
+        demo_build.verilate, "run", lambda cmd, *a, **k: runs.append((cmd, k.get("env"))) or 0
+    )
+    job = _job(tmp_path, "openxc7", DVD_ACHIEVED)  # jobs=4
+    demo_build._openxc7(job)
+    nextpnr = [env for cmd, env in runs if Path(cmd[0]).name == "nextpnr-xilinx"]
+    assert nextpnr and all(env["OMP_NUM_THREADS"] == "4" for env in nextpnr)
+    assert demo_build.nextpnr_env(16)["OMP_NUM_THREADS"] == "16"
+
+
 @pytest.mark.parametrize("achieved", [DVD_ACHIEVED, Fraction(0)], ids=["running", "stopped"])
 def test_the_vivado_flow_calls_every_gate(tmp_path: Path, monkeypatch, achieved) -> None:
     _no_tools(monkeypatch, tmp_path)
