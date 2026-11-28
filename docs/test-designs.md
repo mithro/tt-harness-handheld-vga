@@ -103,14 +103,16 @@ Lessons from capturing real boards (from the `tt-vga-capture` project):
   They were first at `data/results/<shuttle>/<macro>/frame_hashes.txt` and moved in commit
   [e112cdb](https://github.com/mithro/tinytapeout-vga-videos/commit/e112cdb8f01f07872ffb4af39270e5524a42d552);
   "The hash lines did not change, and neither did `hash_offset_basis`"
-  ([`docs/consumers.md` at 26b1004](https://github.com/mithro/tinytapeout-vga-videos/blob/26b10048c043b7ab53e3f6f8fac2059740492b6b/docs/consumers.md)).
+  ([`docs/consumers.md` at fd6b16f](https://github.com/mithro/tinytapeout-vga-videos/blob/fd6b16f2cb2d3691a0430c2ef02871552b040d25/docs/consumers.md)).
   `consumers.md` ("Hash inputs") also defines XXH3-128 over rgb6
-  (`frame_hashes.xxh3-128-rgb6.txt`), but at 26b1004 "The archive has no `frames/` subtree.
-  There are no traces, stores, PNGs, pages or `xxh3-128-rgb6` files to download yet"; they
-  come with the re-run of all projects with traces. This project's framebuffer read-back compares pixels, not hashes
+  (`frame_hashes.xxh3-128-rgb6.txt`). At fd6b16f, after the 2026-11-28 re-run
+  ([report](https://github.com/mithro/tinytapeout-vga-videos/blob/fd6b16f2cb2d3691a0430c2ef02871552b040d25/docs/reports/2026-11-rerun.md)),
+  "The archive's `frames/` subtree is published: traces, stores, hash files, PNGs and pages",
+  and "842 `frames.txt` files are committed, two per traced project (`centre-v1` and
+  `tb-v1`)"; "The other hash files are only in the archive". This project's framebuffer read-back compares pixels, not hashes
   ([`tt_harness/host/readback.py`](../tt_harness/host/readback.py)).
   Since e112cdb the files are in vgacap's hash-file format
-  ([frames-format.md](https://github.com/mithro/vgacap/blob/4a3c6701638c67956b54d5dee8f589e89e869b32/docs/frames-format.md)),
+  ([frames-format.md](https://github.com/mithro/vgacap/blob/da9ea98b287740aa11b99263948bb3ca62d961c4/docs/frames-format.md)),
   which `consumers.md` links to and does not restate. The old `frame_hashes.txt` had `#`
   comment lines, then `key: value` lines (id, mode, width, height, clock_hz,
   clocks_per_pixel, capture_after_clock, frames), then one hash per line, frame 0 first.
