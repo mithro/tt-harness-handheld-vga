@@ -346,8 +346,14 @@ class SlotCSR(LiteXModule, AutoCSR):
                         " 0.39 MHz)."
                     ),
                 ),
+                CSRField(
+                    "released",
+                    description=(
+                        "`rst_n` has been written 1 since configuration; a soft reboot keeps it."
+                    ),
+                ),
             ],
-            description="Project clock status.",
+            description="Project clock and reset status.",
         )
         self.comb += [
             slot.ena.eq(self._ena.storage),
@@ -356,6 +362,7 @@ class SlotCSR(LiteXModule, AutoCSR):
             slot.clock_enable.eq(self._clock_enable.storage),
             self._status.fields.locked.eq(slot.locked),
             self._status.fields.clock_running.eq(slot.clock_running),
+            self._status.fields.released.eq(slot.released),
         ]
 
 

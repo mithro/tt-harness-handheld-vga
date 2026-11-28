@@ -234,6 +234,7 @@ def start(
     out_dir: Path | None = None,
     fb_probes: Sequence[int] = (),
     boot_demo_json: bytes | None = None,
+    reboot_at_cycle: int | None = None,
 ) -> Session:
     """Build the simulation as `run` does and start it; the caller talks to it over the
     returned `Session` and must `close` it (a `with` block does)."""
@@ -275,6 +276,8 @@ def start(
     uart_r, uart_w = os.pipe()
     host_r, host_w = os.pipe()
     cmd += ["--uart-fd", str(uart_w), "--uart-in-fd", str(host_r)]
+    if reboot_at_cycle is not None:
+        cmd += ["--reboot-cycle", str(reboot_at_cycle)]
     uart = os.fdopen(uart_r, "rb", buffering=0)
     try:
         with log.open("a") as err:
@@ -310,6 +313,7 @@ def run(
     timeout_s: float = RUN_TIMEOUT_S,
     fb_probes: Sequence[int] = (),
     boot_demo_json: bytes | None = None,
+    reboot_at_cycle: int | None = None,
 ) -> SimResult:
     """Simulate the SoC with `sources`' project; see the module docstring.
 
@@ -317,7 +321,9 @@ def run(
     framebuffer pixels (`y * width + x`) the firmware reports in its `fb` console lines.
     `boot_demo_json`, for tests of the firmware's check at boot: the bytes embedded in the
     firmware instead of `demo_json` (which the build still validates). Nothing is sent to
-    the SoC's UART: serial_rx stays idle.
+    the SoC's UART: serial_rx stays idle. `reboot_at_cycle`: a soft reboot, the SoC's reset
+    asserted again for 16 system cycles from that system cycle (registers without a reset
+    and the memories keep their contents, as with LiteX's `ctrl` reset on a board).
 
     Raises `SimError` if the build fails, the harness reports an error, or the run takes
     longer than `timeout_s` of wall time without `until` or the cycle limit ending it.
@@ -330,6 +336,7 @@ def run(
         out_dir=out_dir,
         fb_probes=fb_probes,
         boot_demo_json=boot_demo_json,
+        reboot_at_cycle=reboot_at_cycle,
     )
     session.close_input()
     reached = False

@@ -3,6 +3,7 @@
 // Verilator harness for the demo build's SoC (tt_harness/soc/sim.py).
 //
 //     Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F --uart-in-fd G
+//          [--reboot-cycle R]
 //
 // Drives two unrelated clocks: sys_clk at S Hz and project_clk at P Hz (P = 0: the
 // project clock never toggles, as with clock_hz 0). project_clk is gated by the SoC's
@@ -10,7 +11,9 @@
 // gate does it: a rising edge due while the enable is 0 is skipped and the clock stays low,
 // a falling edge always happens, so the clock stops and starts on whole cycles. Edges are scheduled on an exact
 // picosecond grid, edge k of a clock at floor(k * 1e12 / (2 f)), so the long-run rate is
-// exact. sys_rst is held high for the first 16 system cycles. The UART line serial_tx
+// exact. sys_rst is held high for the first 16 system cycles, and again for 16 cycles
+// from system cycle R when --reboot-cycle is given (a soft reboot: every register with a
+// reset is reset, reset-less ones and the memories keep their contents). The UART line serial_tx
 // is decoded as 8N1 at B baud, sampled in the middle of each bit in system cycles, and
 // every received byte is written at once (unbuffered) to file descriptor F, a pipe of its
 // own (Verilator prints its messages on standard output), so a reader can stop the
@@ -46,7 +49,7 @@ constexpr uint64_t kPsPerSecond = 1000000000000ULL;
     std::fprintf(stderr,
                  "soc_main: %s\n"
                  "usage: Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F "
-                 "--uart-in-fd G\n",
+                 "--uart-in-fd G [--reboot-cycle R]\n",
                  why);
     std::exit(2);
 }
@@ -146,7 +149,8 @@ struct UartTx {
 
 int main(int argc, char** argv) {
     uint64_t sys_hz = 0, project_hz = 0, baud = 0, max_cycles = 0;
-    uint64_t uart_fd = 0, uart_in_fd = 0;
+    uint64_t uart_fd = 0, uart_in_fd = 0, reboot_cycle = 0;
+    bool reboot = false;
     bool have[6] = {false, false, false, false, false, false};
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -171,12 +175,16 @@ int main(int argc, char** argv) {
         } else if (a == "--uart-in-fd") {
             uart_in_fd = parse_u64("--uart-in-fd", v);
             have[5] = true;
+        } else if (a == "--reboot-cycle") {
+            reboot_cycle = parse_u64("--reboot-cycle", v);
+            reboot = true;
         } else {
             usage(("unknown argument " + a).c_str());
         }
     }
     if (!(have[0] && have[1] && have[2] && have[3] && have[4] && have[5]))
-        usage("all six options are required");
+        usage("the six options other than --reboot-cycle are required");
+    if (reboot && reboot_cycle <= kResetCycles) usage("--reboot-cycle must be after the first reset");
     if (sys_hz == 0 || baud == 0 || baud * 4 > sys_hz) usage("need 0 < 4 * baud <= sys-hz");
 
     auto context = std::make_unique<VerilatedContext>();
@@ -219,6 +227,8 @@ int main(int argc, char** argv) {
 
         cycle++;
         if (cycle == kResetCycles) top->sys_rst = 0;
+        if (reboot && cycle == reboot_cycle) top->sys_rst = 1;
+        if (reboot && cycle == reboot_cycle + kResetCycles) top->sys_rst = 0;
         const int rx = host.step(cycle);
         if (rx < 0) return 6;
         top->serial_rx = rx;  // applied with the next edge's eval

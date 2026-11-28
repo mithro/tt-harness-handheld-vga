@@ -292,41 +292,44 @@ at-speed check; nothing runs.
 The check runs once, before the runner starts, on the design held in reset since
 configuration ([`main.c`](../firmware/main.c), `boot_atspeed`):
 
-1. `slot_clock_enable` 1, then a wait for `slot_status.clock_running` (at most 100 ms);
-2. `atspeed_clocks` = `info_atspeed_clocks`, then `atspeed_control.start` with
+1. `slot_status.released` 1 (a soft reboot): no check;
+2. `slot_clock_enable` 1, then a wait for `slot_status.clock_running` (at most 100 ms);
+3. `atspeed_clocks` = `info_atspeed_clocks`, then `atspeed_control.start` with
    `atspeed_control.hold`, while `slot_rst_n` is still 0;
-3. a wait for `atspeed_status.armed` (at most 10 ms): the check now holds the design's
+4. a wait for `atspeed_status.armed` (at most 10 ms): the check now holds the design's
    reset;
-4. `slot_rst_n` 1, which the slot delivers to the check;
-5. a wait for `atspeed_status.done`, at most `N * 1000 / clock_hz + ATSPEED_MARGIN_MS` ms
+5. `slot_rst_n` 1, which the slot delivers to the check;
+6. a wait for `atspeed_status.done`, at most `N * 1000 / clock_hz + ATSPEED_MARGIN_MS` ms
    (`ATSPEED_MARGIN_MS` is 100, from
    [`tt_harness/soc/limits.py`](../tt_harness/soc/limits.py)); past that,
    `atspeed_control.abort`;
-6. `slot_rst_n` 0 and `slot_clock_enable` 0;
-7. the `atspeed` line.
+7. `slot_rst_n` 0 and `slot_clock_enable` 0;
+8. the `atspeed` line.
 
 What the held start guarantees ([`atspeed.py`](../tt_harness/core/atspeed.py), "A held
 start"):
 
 | Clocks | `rst_n` | `ena` |
 | --- | --- | --- |
-| from step 1 to window clock 0 | 0 | 0 |
+| from step 2 to window clock 0 | 0 | 0 |
 | window clocks 0 to 9 | 0 | 1 |
 | window clock 10 on | 1 | 1 |
 
 No clock before window clock 0 has `rst_n` 1
 ([`tests/test_atspeed.py`](../tests/test_atspeed.py),
 `test_a_held_check_owns_the_design_s_first_release`). The design is clocked in reset from
-step 1, which the reference's power-up is not. A register that reset does not set and that
+step 2, which the reference's power-up is not. A register that reset does not set and that
 changes while the design is in reset can therefore still differ from the reference.
 
 A second check would start from what the design did in the first. So another check needs a
-new configuration (load the bitstream again).
+new configuration (load the bitstream again). A soft reboot keeps `slot_status.released`
+and runs none.
 
 | Case | `status` | Reason |
 | --- | --- | --- |
 | `clock_hz` 0 | `not_run` | the project clock is stopped |
 | `demo.json` refused | none | no `atspeed` line |
+| `slot_status.released` 1 | `not_run` | the project has run since configuration |
 | time limit over `DEMO_MAX_MS` | `not_run` | the limit does not fit |
 | no running clock in 100 ms | `not_run` | the clock did not start |
 | not `armed` in 10 ms | `not_run` | the check did not take the reset over |
@@ -480,7 +483,7 @@ Generated from `tt_harness.soc.registers.reference_soc()`. Addresses are byte ad
 | `slot_rst_n` | `0xf0008004` | 1 | 1 | read-write | `0x0` |
 | `slot_ui_in` | `0xf0008008` | 1 | 8 | read-write | `0x0` |
 | `slot_clock_enable` | `0xf000800c` | 1 | 1 | read-write | `0x0` |
-| `slot_status` | `0xf0008010` | 1 | 2 | read-only | - |
+| `slot_status` | `0xf0008010` | 1 | 3 | read-only | - |
 
 #### `slot_ena`
 
@@ -500,15 +503,17 @@ The project's `ui_in`. A level. Bits 6:4 come from the gamepad emulator instead 
 
 #### `slot_status`
 
-Project clock status.
+Project clock and reset status.
 
 | Field | Bits | Access | Reset |
 |---|---|---|---|
 | `locked` | 0 | read-only | - |
 | `clock_running` | 1 | read-only | - |
+| `released` | 2 | read-only | - |
 
 - `locked`: The MMCM is locked.
 - `clock_running`: The project clock has been seen running in the last 512 system clocks (reads 1 for a clock of 1 MHz and up; flickers below about 0.39 MHz).
+- `released`: `rst_n` has been written 1 since configuration; a soft reboot keeps it.
 
 ### `gamepad`
 

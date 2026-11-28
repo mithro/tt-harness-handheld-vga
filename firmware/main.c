@@ -372,7 +372,8 @@ static void state_line(uint32_t t_ms, const char *field, uint32_t value, int hex
 // since configuration (tt_harness/core/atspeed.py, "A held start"). Before the window the
 // design is clocked in reset with `ena` 0. The CRC is stored, and the slot goes back to
 // reset with the clock stopped for the runner. `atspeed N` reports the stored result;
-// another check needs a new configuration.
+// another check needs a new configuration (a soft reboot finds `slot_status.released` set
+// and does not run one).
 
 static uint32_t boot_n;    // info_atspeed_clocks
 static uint32_t boot_crc;  // valid when boot_why is 0
@@ -415,6 +416,11 @@ static void boot_atspeed(void) {
     boot_n = info_atspeed_clocks_read();
     if (clock_hz_requested == 0) {
         boot_why = "no at-speed check: the project clock is stopped (clock_hz 0)";
+        boot_report(clock_ms());
+        return;
+    }
+    if (slot_status_read() & (1u << CSR_SLOT_STATUS_RELEASED_OFFSET)) {
+        boot_why = "no at-speed check: project has run since configuration";
         boot_report(clock_ms());
         return;
     }

@@ -212,6 +212,7 @@ class ProjectSlot(Module):
         self.clock_enable = Signal()
         self.locked = Signal()
         self.clock_running = Signal()
+        self.released = Signal(reset_less=True)
         # project-domain: the design's raw outputs and the pins driven into it.
         self.uo_out = Signal(8)
         self.uio_out = Signal(8)
@@ -258,6 +259,9 @@ class ProjectSlot(Module):
         self.rst_req = rst_req = Signal(reset=1)
         mark(ce_x, CDC_SOURCE)  # read by ProjectClock's enable synchroniser
         mark(rst_req, CDC_SOURCE)  # the asynchronous clear of the reset flops
+        # `released`: `rst_n` has been written 1 since configuration (the reset request
+        # was cleared). Reset-less: the SoC's own reset (a soft reboot) keeps it.
+        self.sync += If(~rst_req, self.released.eq(1))
         self.sync += [
             ce_x.eq(self.clock_enable),
             If(~self.rst_n, rst_req.eq(1)).Elif(

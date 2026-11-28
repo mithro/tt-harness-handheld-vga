@@ -289,3 +289,40 @@ def test_sim_with_clock_hz_0_nothing_waits_on_the_project_clock(tmp_path: Path) 
     mode = [fields(ln) for ln in out if ln.startswith("mode ")]
     assert mode and all(m == {"t_ms": m["t_ms"], "status": "no_signal"} for m in mode)
     assert sum(ln.startswith("fb ") for ln in out) >= 5
+
+
+REBOOT_CYCLE = 5_000_000  # 100 ms at 50 MHz: after the first boot has released the design
+
+
+def test_sim_a_soft_reboot_does_not_check_a_design_that_has_run(tmp_path: Path) -> None:
+    """The SoC's reset again (a soft reboot) after the first boot: the firmware starts again,
+    finds `slot_status.released` set (a reset-less flag) and does not run the boot at-speed
+    check on a design that has run since configuration."""
+
+    def until(text: str) -> bool:
+        out = complete(text)
+        boots = [i for i, ln in enumerate(out) if ln.startswith("boot ")]
+        return len(boots) == 2 and any(ln.startswith("error msg=") for ln in out[boots[1] :])
+
+    result = sim.run(
+        _counter(),
+        counter_demo(),
+        ATSPEED_CLOCKS,
+        until=until,
+        max_cycles=20_000_000,
+        out_dir=tmp_path,
+        reboot_at_cycle=REBOOT_CYCLE,
+    )
+    assert result.reached_until, result.text[-3000:]
+    out = complete(result.text)
+    boots = [i for i, ln in enumerate(out) if ln.startswith("boot ")]
+    first, second = out[boots[0] : boots[1]], out[boots[1] :]
+    checks = [fields(ln) for ln in first if ln.startswith("atspeed ")]
+    assert len(checks) == 1 and checks[0]["status"] == "ok", first
+    assert "state t_ms=" in "\n".join(first) and any("source=enable" in ln for ln in first)
+    again = [i for i, ln in enumerate(second) if ln.startswith("atspeed ")]
+    assert len(again) == 1, second
+    assert fields(second[again[0]])["status"] == "not_run"
+    assert second[again[0] + 1] == (
+        "error msg=no at-speed check: project has run since configuration"
+    )
