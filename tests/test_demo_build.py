@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from tt_harness import clock_build as cb
-from tt_harness import demo_build, demo_netlist, pool
+from tt_harness import demo_build, demo_netlist, mmcm_fasm, pool
 from tt_harness.build import BuildError, InputDriverError, TimingError
 from tt_harness.core import cdc, clocking
 from tt_harness.demo import validate
@@ -36,6 +36,8 @@ DEMOS = {
 }
 # The MMCM setting for 25.175 MHz from 100 MHz: 100 MHz * 9 / 35.75.
 DVD_ACHIEVED = Fraction(100_000_000 * 9 * 4, 143)
+# What the openXC7 bitstream gate requires of the dvd build's MMCM.
+DVD_OPENXC7 = demo_build.BitstreamClock(clocking.solve(100_000_000, 25_175_000), True)
 LOG = Path("build.log")
 
 
@@ -222,7 +224,7 @@ def test_feedback_and_input_gates_are_run(tmp_path: Path, monkeypatch) -> None:
         cb, "decode_bitstream", _fake_decode(FEEDBACK / "arty-openxc7-internal-bad.fasm")
     )
     with pytest.raises(BuildError, match="feedback"):
-        demo_build.release_bitstream(unchecked, bad_out, log)
+        demo_build.release_bitstream(unchecked, bad_out, log, DVD_OPENXC7)
     assert not unchecked.exists() and not (bad_out / "arty_demo.bit").exists()
 
     good_out = tmp_path / "good"
@@ -232,10 +234,49 @@ def test_feedback_and_input_gates_are_run(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         cb, "decode_bitstream", _fake_decode(FEEDBACK / "arty-openxc7-zhold-good.fasm")
     )
-    bitstream, source = demo_build.release_bitstream(unchecked, good_out, log)
+    bitstream, source = demo_build.release_bitstream(unchecked, good_out, log, DVD_OPENXC7)
     assert bitstream == good_out / "arty_demo.bit" and bitstream.is_file()
     assert "CLKFBOUT" in source
 
+
+def test_the_openxc7_bitstream_has_the_settings_dividers(tmp_path: Path) -> None:
+    # The dividers are decoded from the bitstream (clock_build.mmcm_values) and must be what
+    # nextpnr-xilinx writes for the setting; the real dvd build's decoded MMCM passes.
+    log = tmp_path / "build.log"
+    dvd = _text("openxc7-dvd-mmcm.fasm")
+    assert demo_build.gate_bitstream_clock(dvd, DVD_OPENXC7, log).endswith("CLKFBOUT2IN")
+    assert "MMCM dividers in the bitstream: the setting's" in log.read_text()
+    # Another setting (the logo's 31.5 MHz) is refused, naming the fields.
+    logo = demo_build.BitstreamClock(clocking.solve(100_000_000, 31_500_000), True)
+    with pytest.raises(ProjectClockError, match="CLKOUT0_CLKOUT1_HIGH_TIME is 16, not 12"):
+        demo_build.gate_bitstream_clock(dvd, logo, log)
+    # One divider bit changed in the bitstream is refused.
+    frac = dvd.replace("CLKOUT0_CLKOUT2_FRAC[2:0] = 3'b110", "CLKOUT0_CLKOUT2_FRAC[2:0] = 3'b111")
+    assert frac != dvd
+    with pytest.raises(ProjectClockError, match="CLKOUT0_CLKOUT2_FRAC is 7, not 6"):
+        demo_build.gate_bitstream_clock(frac, DVD_OPENXC7, log)
+    # Vivado encodes the same setting differently (an odd-integer fractional divider), which
+    # is why its bitstream is not held to nextpnr's encoding: its read-back is checked.
+    vivado = (FEEDBACK / "arty-vivado-internal-good.fasm").read_text()
+    with pytest.raises(ProjectClockError, match="CLKOUT0_CLKOUT1_HIGH_TIME is 17, not 16"):
+        demo_build.gate_bitstream_clock(vivado, DVD_OPENXC7, log)
+    dvd_vivado = demo_build.BitstreamClock(DVD_OPENXC7.setting, nextpnr_dividers=False)
+    assert demo_build.gate_bitstream_clock(vivado, dvd_vivado, log).endswith("CLKFBOUT2IN")
+
+
+def test_the_dividers_are_nextpnr_xilinx_s_encoding() -> None:
+    # mmcm_fasm.nextpnr_dividers against nextpnr-xilinx's own output for settings with every
+    # kind of counter: whole, fractional with odd and even integer parts, a fractional
+    # multiplier, DIVCLK 1 (NO_COUNT) and DIVCLK 4 and 8.
+    cases = json.loads(_text("nextpnr-mmcm-dividers.json"))
+    assert len(cases) >= 10
+    for case in cases:
+        got = mmcm_fasm.nextpnr_dividers(case["divclk"], case["mult"], case["div"])
+        assert {k: v for k, v in got.items() if v} == case["fields"], case["name"]
+
+
+def test_the_input_gate_reads_both_flows_reports(tmp_path: Path) -> None:
+    log = tmp_path / "build.log"
     # Inputs (Vivado): the routed design's drivers of the project's inputs. The saved
     # report passes; the same with one input driven by a LUT, or by a flop on sys, fails.
     found = _vivado_verify(_vivado_out(tmp_path / "inputs-good"))

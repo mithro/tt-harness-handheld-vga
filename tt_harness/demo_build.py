@@ -97,6 +97,7 @@ from tt_harness.build import (
     undeclared_symbols,
 )
 from tt_harness.core import cdc
+from tt_harness.core.clocking import MmcmSetting
 from tt_harness.core.slot import PROJECT_INSTANCE
 from tt_harness.demo_netlist import (
     _LUTRAM,
@@ -142,10 +143,6 @@ LIMIT_CROSS = (
 LIMIT_ASYNC_REG = (
     "openXC7: ASYNC_REG is not passed to nextpnr-xilinx, which does not place synchroniser "
     "flops together"
-)
-LIMIT_MMCM_DECODE = (
-    "openXC7: the achieved clock is the MMCM setting nextpnr was given; the bitstream's "
-    "divider encoding is not decoded back to a frequency"
 )
 
 
@@ -361,9 +358,14 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
     return timing, counts
 
 
+def vivado_mmcm_props(text: str) -> dict[str, str]:
+    """The routed MMCM's properties as Vivado reads them back (`VIVADO_FACTS`)."""
+    return {m["prop"]: m["value"] for m in _V_MMCM.finditer(text)}
+
+
 def vivado_mmcm(text: str, log: Path) -> Fraction:
     """The project clock the routed MMCM produces, from its read-back properties."""
-    props = {m["prop"]: m["value"] for m in _V_MMCM.finditer(text)}
+    props = vivado_mmcm_props(text)
     try:
         mult = Fraction(props["CLKFBOUT_MULT_F"])
         div = Fraction(props["CLKOUT0_DIVIDE_F"])
@@ -634,6 +636,9 @@ class FlowResult:
     crossings: dict[str, int]
     input_drivers: tuple[tuple[str, str], ...]
     resources: dict[str, float]
+    # Vivado: the routed MMCM's properties read back (COMPENSATION reads INTERNAL for the
+    # direct feedback loop; the gate is the decoded CLKFBIN source, `gate_bitstream_clock`).
+    mmcm_readback: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -728,28 +733,57 @@ def gate_inputs(
     return summary
 
 
-def gate_feedback(bitstream: Path, out_dir: Path, log: Path) -> str:
-    """Decode the bitstream and require the MMCM's dedicated feedback; return its source."""
-    board = cb.ARTY
-    decoded = out_dir / f"{arty_demo.TOP}.decoded.fasm"
-    cb.decode_bitstream(bitstream, board.parts["openxc7"], decoded, log)
+@dataclass(frozen=True)
+class BitstreamClock:
+    """What the bitstream gate requires of the decoded bitstream's MMCM: its own feedback,
+    and with `nextpnr_dividers` (openXC7) the divider fields nextpnr-xilinx writes for
+    `setting` (`mmcm_fasm.nextpnr_dividers`). Vivado's dividers are checked on its read-back
+    properties instead (`vivado_mmcm`): its encoding of an odd-integer fractional divider
+    differs from nextpnr-xilinx's (docs/results/2026-11-spike-b-project-clock.md)."""
+
+    setting: MmcmSetting
+    nextpnr_dividers: bool
+
+
+def gate_bitstream_clock(fasm: str, want: BitstreamClock, log: Path) -> str:
+    """The checks on the decoded bitstream; returns the feedback source."""
     try:
-        source = mmcm_fasm.check_feedback(decoded.read_text())
+        source = mmcm_fasm.check_feedback(fasm)
     except mmcm_fasm.FeedbackError as e:
         raise BuildError(f"feedback: {e}", log) from e
     _note(log, f"feedback: CLKFBIN from {source}")
+    if want.nextpnr_dividers:
+        s = want.setting
+        try:
+            mmcm_fasm.check_dividers(cb.mmcm_values(fasm), s.divclk, s.mult, s.div)
+        except mmcm_fasm.DividerError as e:
+            raise ProjectClockError(f"openXC7: {e}", log) from e
+        _note(
+            log,
+            f"MMCM dividers in the bitstream: the setting's (DIVCLK {s.divclk}, MULT {s.mult}, "
+            f"DIV {s.div})",
+        )
     return source
 
 
-def release_bitstream(unchecked: Path, out_dir: Path, log: Path) -> tuple[Path, str]:
-    """The last gate: decode `unchecked` and require the MMCM's own feedback. On success it
-    becomes `arty_demo.bit` (returned with the feedback source); on any failure it is
-    deleted, so no bitstream is left."""
+def gate_feedback(bitstream: Path, out_dir: Path, log: Path, want: BitstreamClock) -> str:
+    """Decode the bitstream and run `gate_bitstream_clock` on it."""
+    decoded = out_dir / f"{arty_demo.TOP}.decoded.fasm"
+    cb.decode_bitstream(bitstream, cb.ARTY.parts["openxc7"], decoded, log)
+    return gate_bitstream_clock(decoded.read_text(), want, log)
+
+
+def release_bitstream(
+    unchecked: Path, out_dir: Path, log: Path, want: BitstreamClock
+) -> tuple[Path, str]:
+    """The last gate: decode `unchecked` and check its MMCM (`gate_bitstream_clock`). On
+    success it becomes `arty_demo.bit` (returned with the feedback source); on any failure it
+    is deleted, so no bitstream is left."""
     bitstream = Path(out_dir) / f"{arty_demo.TOP}.bit"
     try:
         if not unchecked.is_file():
             raise BuildError(f"no bitstream was written ({unchecked})", log)
-        feedback = gate_feedback(unchecked, out_dir, log)
+        feedback = gate_feedback(unchecked, out_dir, log, want)
     except BaseException:
         unchecked.unlink(missing_ok=True)
         raise
@@ -1018,7 +1052,7 @@ def vivado_verify(out: Path, text: str, top_v: str, achieved: Fraction, log: Pat
         raise BuildError("Vivado wrote no utilization report", log)
     resources = vivado_resources(util.read_text())
     check_part(vivado_part_use(resources), "Vivado (routed)", log)
-    return FlowResult(timing, counts, inputs, resources)
+    return FlowResult(timing, counts, inputs, resources, vivado_mmcm_props(facts))
 
 
 # The build ------------------------------------------------------------------------------------
@@ -1106,7 +1140,8 @@ def build(
     except BaseException:
         job.unchecked_bit.unlink(missing_ok=True)
         raise
-    bitstream, feedback = release_bitstream(job.unchecked_bit, out_dir, log)
+    want = BitstreamClock(setting, nextpnr_dividers=toolchain == "openxc7")
+    bitstream, feedback = release_bitstream(job.unchecked_bit, out_dir, log, want)
     timing, crossings = found.timing, found.crossings
     inputs, resources = found.input_drivers, found.resources
     limitations: list[str] = []
@@ -1116,7 +1151,6 @@ def build(
             LIMIT_CROSS,
             LIMIT_NO_DSP,
             LIMIT_ASYNC_REG,
-            LIMIT_MMCM_DECODE,
         ]
     with log.open("a") as f:
         for name, d in sorted(timing.items()):
@@ -1152,6 +1186,9 @@ def build(
         "clock_hz": entry.clock_hz,
         "achieved_clock_hz": [achieved.numerator, achieved.denominator],
         "mmcm": {"divclk": setting.divclk, "mult": setting.mult, "div": setting.div},
+        # Vivado: the routed MMCM's properties as it reads them back (COMPENSATION INTERNAL
+        # for the direct feedback loop; the decoded CLKFBIN source is the gate).
+        "mmcm_readback": found.mmcm_readback,
         "timing": {k: asdict(d) for k, d in sorted(timing.items())},
         "crossings": crossings,
         "feedback_source": feedback,
