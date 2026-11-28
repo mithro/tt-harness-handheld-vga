@@ -127,12 +127,15 @@ then run as follows.
 
 | Gate | Vivado requires | openXC7 requires |
 |---|---|---|
-| clocks | `osc` and `sys` only; no MMCME2_ADV | a `ctx.addClock` for `osc` and `sys` only; a buffer driven by an MMCM refused |
+| clocks constrained | exactly `osc` and `sys` | a `ctx.addClock` for exactly `osc` and `sys` |
+| MMCM in the netlist | no MMCME2_ADV cell | no clock buffer driven by an MMCM |
 | untimed endpoints | only those `check_timing` lists "due to constant clock" | only those on `$PACKER_VCC_NET` or `$PACKER_GND_NET` |
 | crossings | none | none |
-| project inputs | a constant, or a flip-flop with `<const0>` on `C`, not inverted | a constant, or a flip-flop with the constant bit `0` on `C`, not inverted |
+| project input driver | a constant or a flip-flop | a constant or a flip-flop |
+| project input flip-flop clock | `<const0>` on `C` | the constant bit `0` on `C` |
+| project input flip-flop inversion | none | none |
 | part limits | as running | as running |
-| MMCM feedback and dividers | no MMCM in the decoded bitstream | no MMCM in the decoded bitstream |
+| MMCM in the decoded bitstream | none | none |
 
 `<const0>` is Vivado's ground net; `input_gate.yosys_constant_clocks` gives a Yosys
 constant-0 clock bit the same name, so one check serves both flows. The record's

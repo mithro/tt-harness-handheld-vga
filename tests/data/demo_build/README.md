@@ -22,32 +22,32 @@ run at that clock to build the second required frequency.
 Made by [`scripts/demo_build_fixtures.py`](../../../scripts/demo_build_fixtures.py) with
 [Yosys](https://github.com/YosysHQ/yosys) `synth_xilinx`, as the openXC7 flow runs it.
 
-| File | Crossings |
-|---|---|
-| [`yosys-crossing-good.json`](yosys-crossing-good.json) | one marked `MultiBitCrossing`, its `dst` read through an alias |
-| [`yosys-crossing-bad.json`](yosys-crossing-bad.json) | the same, and a plain `project` counter read by a `sys` register |
+| File | Marked crossing | Read through an alias | Unmarked crossing |
+|---|---|---|---|
+| [`yosys-crossing-good.json`](yosys-crossing-good.json) | one `MultiBitCrossing` | its `dst` | none |
+| [`yosys-crossing-bad.json`](yosys-crossing-bad.json) | one `MultiBitCrossing` | its `dst` | a `project` counter read by a `sys` register |
 
 ## Fragments of a real build
 
 Cut by [`scripts/demo_build_fragments.py`](../../../scripts/demo_build_fragments.py) from the
 dvd_screensaver build at 25.175 MHz (after block RAM cut (a)), one directory per toolchain.
 
-| File | Toolchain | Content |
-|---|---|---|
-| [`vivado-facts.log`](vivado-facts.log) | [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) 2025.2 | the run's `tt-harness` lines |
-| [`vivado-check-timing.rpt`](vivado-check-timing.rpt) | Vivado 2025.2 | `check_timing -verbose`, header cut |
-| [`vivado-project-inputs.rpt`](vivado-project-inputs.rpt) | Vivado 2025.2 | the input gate's report |
-| [`vivado-utilization.rpt`](vivado-utilization.rpt) | Vivado 2025.2 | `report_utilization`, header cut |
-| [`nextpnr.log`](nextpnr.log) | [openXC7](https://github.com/openXC7) 0.8.2 | the pre-pack script's clock lines, nextpnr's timing and utilisation lines |
-| [`yosys-utilization.txt`](yosys-utilization.txt) | Yosys 0.71+77 | `stat` |
-| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist cut to the project inputs' drivers, clock chains and clears |
-| [`dvd-top-instance.v`](dvd-top-instance.v) | LiteX | the generated top's project instance and its input nets' `assign`s |
+| File | Toolchain | Source | Kept |
+|---|---|---|---|
+| [`vivado-facts.log`](vivado-facts.log) | [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) 2025.2 | the build log | the `tt-harness` fact lines |
+| [`vivado-check-timing.rpt`](vivado-check-timing.rpt) | Vivado 2025.2 | `check_timing -verbose` | all but four header lines |
+| [`vivado-project-inputs.rpt`](vivado-project-inputs.rpt) | Vivado 2025.2 | the input gate's report | all |
+| [`vivado-utilization.rpt`](vivado-utilization.rpt) | Vivado 2025.2 | `report_utilization` | all but four header lines |
+| [`nextpnr.log`](nextpnr.log) | [openXC7](https://github.com/openXC7) 0.8.2 | the nextpnr-xilinx log | the clock lines of the pre-pack script and the timing and utilisation lines |
+| [`yosys-utilization.txt`](yosys-utilization.txt) | Yosys 0.71+77 | `stat` | all |
+| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist | the project inputs' drivers with their clock chains and clears |
+| [`dvd-top-instance.v`](dvd-top-instance.v) | LiteX | the generated top | the project instance and its input nets' `assign`s |
 
 ## A build over the XC7A35T
 
-| File | Toolchain | Content |
-|---|---|---|
-| [`nextpnr-over-35t.log`](nextpnr-over-35t.log) | [openXC7](https://github.com/openXC7) 0.8.2 | as `nextpnr.log`, from the dvd_screensaver build at 25.175 MHz before block RAM cut (a) |
+| File | Toolchain | Kept | Build |
+|---|---|---|---|
+| [`nextpnr-over-35t.log`](nextpnr-over-35t.log) | [openXC7](https://github.com/openXC7) 0.8.2 | as `nextpnr.log` | dvd_screensaver at 25.175 MHz before block RAM cut (a) |
 
 Cut with `scripts/demo_build_fragments.py --nextpnr-only nextpnr-over-35t.log --openxc7 DIR`.
 [nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx) placed and routed it with 34
@@ -58,10 +58,10 @@ RAMB36 and 37 RAMB18 (52.5 block RAM tiles, over the part's 50), so the part gat
 Cut by [`scripts/demo_build_mmcm_fixtures.py`](../../../scripts/demo_build_mmcm_fixtures.py)
 from bitstreams written by openXC7 0.8.2 and decoded with `bit2fasm`.
 
-| File | Content |
-|---|---|
-| [`nextpnr-mmcm-dividers.json`](nextpnr-mmcm-dividers.json) | per setting, the non-zero divider fields of the decoded MMCM |
-| [`openxc7-dvd-mmcm.fasm`](openxc7-dvd-mmcm.fasm) | the MMCM tile's lines of the dvd_screensaver build at 25.175 MHz |
+| File | Content | From |
+|---|---|---|
+| [`nextpnr-mmcm-dividers.json`](nextpnr-mmcm-dividers.json) | the decoded MMCM's non-zero divider fields | each setting's bitstream |
+| [`openxc7-dvd-mmcm.fasm`](openxc7-dvd-mmcm.fasm) | the MMCM tile's lines | the dvd_screensaver build at 25.175 MHz |
 
 The settings are the ten of [`scripts/mmcm_encoding_probe.py`](../../../scripts/mmcm_encoding_probe.py)
 (spike B, for the `xc7a100tcsg324-1`,
