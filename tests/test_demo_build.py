@@ -306,7 +306,7 @@ def test_more_than_the_part_has_fails_in_both_flows_even_when_placed() -> None:
             BuildError, match=f"over the XC7A35T: .*{key if key != 'RAMB18' else 'block RAM tiles'}"
         ):
             demo_build.check_part({**ok, key: over}, "test", LOG)
-    with pytest.raises(BuildError, match="no block RAM figures"):
+    with pytest.raises(BuildError, match="test: no FF, RAMB36, RAMB18 figure"):
         demo_build.check_part({"LUT": 1}, "test", LOG)
     # The pre-cut design, which nextpnr-xilinx placed and routed (its chip database has the
     # die's 75 RAMB36): 34 RAMB36 and 37 RAMB18 are 52.5 tiles, refused.
@@ -315,10 +315,79 @@ def test_more_than_the_part_has_fails_in_both_flows_even_when_placed() -> None:
     placed = demo_build.nextpnr_part_use(demo_build.nextpnr_resources(over))
     assert placed == {"FF": 3685, "RAMB36": 34, "RAMB18": 37}
     with pytest.raises(BuildError, match=r"52.5 block RAM tiles"):
-        demo_build.check_part(placed, "nextpnr-xilinx (placed)", LOG)
+        demo_build.check_part(placed, "nextpnr-xilinx (placed)", LOG, demo_build.NEXTPNR_PART_KEYS)
     # Yosys's figure counts each LUTRAM and SRL cell's LUT sites.
     stat = demo_build.yosys_resources(_text("yosys-utilization.txt"))
     assert stat["LUT_SITES"] >= stat["LUT"] + stat["LUTRAM"]
+
+
+def _part_use(source: str, text: str) -> dict:
+    if source == "vivado":
+        return demo_build.vivado_part_use(demo_build.vivado_resources(text))
+    if source == "yosys":
+        return demo_build.yosys_part_use(demo_build.yosys_resources(text))
+    return demo_build.nextpnr_part_use(demo_build.nextpnr_resources(text))
+
+
+PART_SOURCES = {
+    # source: (saved report, the keys it must give, a line of each key's figure)
+    "vivado": (
+        "vivado-utilization.rpt",
+        demo_build.PART_KEYS,
+        {
+            "LUT": "| Slice LUTs ",
+            "FF": "| Slice Registers ",
+            "RAMB36": "|   RAMB36/FIFO*",
+            "RAMB18": "|   RAMB18 ",
+        },
+    ),
+    "yosys": (
+        "yosys-utilization.txt",
+        demo_build.PART_KEYS,
+        {"LUT": "   LUT6", "FF": "   FDRE", "RAMB36": "   RAMB36E1", "RAMB18": "   RAMB18E1"},
+    ),
+    "nextpnr": (
+        "nextpnr.log",
+        demo_build.NEXTPNR_PART_KEYS,
+        {"FF": " SLICE_FFX:", "RAMB36": " RAMB36E1:", "RAMB18": " RAMB18E1:"},
+    ),
+}
+
+
+@pytest.mark.parametrize("source", PART_SOURCES)
+def test_the_part_gate_refuses_a_report_without_its_figures(source: str) -> None:
+    name, keys, lines = PART_SOURCES[source]
+    text = _text(name)
+    keyset = {"nextpnr": demo_build.NEXTPNR_PART_KEYS}.get(source, demo_build.PART_KEYS)
+    assert keys == keyset and set(lines) == set(keys)
+    # The saved report gives every figure.
+    demo_build.check_part(_part_use(source, text), source, LOG, keys)
+    # No utilisation block at all.
+    with pytest.raises(BuildError, match=f"{source}: no {', '.join(keys)} figure"):
+        demo_build.check_part(_part_use(source, "nothing here\n"), source, LOG, keys)
+    # One figure's line missing: that key is named (Yosys: the cell table no longer adds up
+    # to its total, so it gives no figure at all, rather than a 0).
+    for key, marker in lines.items():
+        cut = "\n".join(ln for ln in text.splitlines() if marker not in ln)
+        assert cut != text, (source, key)
+        missing = ", ".join(keys) if source == "yosys" else key
+        with pytest.raises(BuildError, match=f"{source}: no {missing} figure"):
+            demo_build.check_part(_part_use(source, cut), source, LOG, keys)
+
+
+def test_the_nextpnr_utilisation_block_is_read_to_its_end() -> None:
+    # Every bel, those in use 0 included, however long the block: the saved block's lines
+    # padded so that its last bels lie past 4000 characters (the old window).
+    text = _text("nextpnr.log")
+    found = demo_build.nextpnr_resources(text)
+    assert found["pnr:RAMB36E1"] == 26 and found["pnr:RAMB18E1"] == 37
+    assert found["pnr:DSP48E1"] == 0
+    padded = text.replace("Info: \t", "Info: \t" + " " * 100)
+    block = padded[padded.rfind("Info: Device utilisation:") :]
+    bels = [ln for ln in block.splitlines() if re.match(r"^Info:\s+\w+:\s+\d+/", ln)]
+    assert block.index(bels[-1]) > 4000
+    assert demo_build.nextpnr_resources(padded) == found
+    assert len(found) == len(bels)
 
 
 # The real builds ----------------------------------------------------------------------------

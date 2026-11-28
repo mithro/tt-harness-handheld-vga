@@ -842,38 +842,59 @@ LUT_SITES = {
 }
 
 
+_YOSYS_TOTAL = re.compile(r"^\s+(?P<n>\d+)\s+cells\s*$", re.MULTILINE)
+
+
 def yosys_resources(stat: str) -> dict[str, int]:
-    """LUT, FF, RAMB36, RAMB18, LUTRAM, SRL and DSP counts from Yosys's `stat` (the last
-    report in the text)."""
+    """LUT, FF, RAMB36, RAMB18, LUTRAM, SRL, LUT_SITES and DSP counts from Yosys's `stat` (its
+    last cell table). A cell type the table does not list is 0, so the figures are given only
+    when the table is whole: its types' counts must add up to its `N cells` total. Otherwise
+    the result is empty, and `check_part` refuses it."""
+    totals = list(_YOSYS_TOTAL.finditer(stat))
+    if not totals:
+        return {}
+    total = totals[-1]
     counts: dict[str, int] = {}
-    for m in _YOSYS_CELL.finditer(stat):
+    for line in stat[total.end() :].splitlines()[1:]:
+        m = _YOSYS_CELL.fullmatch(line)
+        if m is None:
+            break
         counts[m["type"]] = int(m["n"])
-    out = {
-        "LUT": sum(n for t, n in counts.items() if re.fullmatch(r"LUT[1-6]", t)),
+    if sum(counts.values()) != int(total["n"]):
+        return {}
+    luts = sum(n for t, n in counts.items() if re.fullmatch(r"LUT[1-6]", t))
+    return {
+        "LUT": luts,
         "FF": sum(n for t, n in counts.items() if t in FLIP_FLOPS),
         "RAMB36": counts.get("RAMB36E1", 0),
         "RAMB18": counts.get("RAMB18E1", 0),
         "LUTRAM": sum(n for t, n in counts.items() if _LUTRAM.match(t)),
         "SRL": counts.get("SRL16E", 0) + counts.get("SRLC32E", 0),
-        "LUT_SITES": sum(n for t, n in counts.items() if re.fullmatch(r"LUT[1-6]", t))
-        + sum(n * LUT_SITES.get(t, 0) for t, n in counts.items()),
+        "LUT_SITES": luts + sum(n * LUT_SITES.get(t, 0) for t, n in counts.items()),
         "DSP": counts.get("DSP48E1", 0),
     }
-    return out
 
 
-def check_part(used: dict[str, float], where: str, log: Path) -> float:
-    """`BuildError` if `used` (LUT, FF, RAMB36, RAMB18; LUT and FF where the tool's count is
-    comparable) is over the XC7A35T (`arty_demo.PART_LIMITS`). Returns the block RAM tiles
-    used (a RAMB18 is half a tile)."""
-    if "RAMB36" not in used or "RAMB18" not in used:
-        raise BuildError(f"{where}: no block RAM figures in {used}", log)
+# The figures each source must give for the part check (nextpnr-xilinx's LUT bels are half-LUT
+# units, not LUT6 sites, so its LUT check is Yosys's).
+PART_KEYS = ("LUT", "FF", "RAMB36", "RAMB18")
+NEXTPNR_PART_KEYS = ("FF", "RAMB36", "RAMB18")
+
+
+def check_part(
+    used: dict[str, float], where: str, log: Path, keys: tuple[str, ...] = PART_KEYS
+) -> float:
+    """`BuildError` if any of `keys` is missing from `used`, or if `used` is over the XC7A35T
+    (`arty_demo.PART_LIMITS`). Returns the block RAM tiles used (a RAMB18 is half a tile)."""
+    missing = [k for k in keys if k not in used]
+    if missing:
+        raise BuildError(f"{where}: no {', '.join(missing)} figure in the report ({used})", log)
     limits = arty_demo.PART_LIMITS
     tiles = used["RAMB36"] + used["RAMB18"] / 2
     over = [
         f"{used[k]:g} {k} of {limits[k]}"
         for k in ("LUT", "FF")
-        if k in used and used[k] > limits[k]
+        if k in keys and used[k] > limits[k]
     ]
     if tiles > limits["BLOCK_RAM_TILES"]:
         over.append(
@@ -888,28 +909,21 @@ def check_part(used: dict[str, float], where: str, log: Path) -> float:
     return tiles
 
 
+_PNR_PART = {"FF": "pnr:SLICE_FFX", "RAMB36": "pnr:RAMB36E1", "RAMB18": "pnr:RAMB18E1"}
+
+
 def nextpnr_part_use(resources: dict[str, int]) -> dict[str, int]:
-    """nextpnr-xilinx's placed counts the part check compares: FF and block RAM. Its LUT
-    bels (`SLICE_LUTX`) are half-LUT units, not LUT6 sites, so the LUT check is Yosys's."""
-    return {
-        "FF": resources.get("pnr:SLICE_FFX", 0),
-        "RAMB36": resources.get("pnr:RAMB36E1", 0),
-        "RAMB18": resources.get("pnr:RAMB18E1", 0),
-    }
+    """nextpnr-xilinx's placed FF and block RAM counts (missing when its report lacks them)."""
+    return {k: resources[v] for k, v in _PNR_PART.items() if v in resources}
 
 
 def yosys_part_use(resources: dict[str, int]) -> dict[str, int]:
-    return {
-        "LUT": resources["LUT_SITES"],
-        "FF": resources["FF"],
-        "RAMB36": resources["RAMB36"],
-        "RAMB18": resources["RAMB18"],
-    }
+    keys = {"LUT": "LUT_SITES", "FF": "FF", "RAMB36": "RAMB36", "RAMB18": "RAMB18"}
+    return {k: resources[v] for k, v in keys.items() if v in resources}
 
 
 def vivado_part_use(resources: dict[str, float]) -> dict[str, float]:
-    keys = ("LUT", "FF", "RAMB36", "RAMB18")
-    return {k: resources[k] for k in keys if k in resources}
+    return {k: resources[k] for k in PART_KEYS if k in resources}
 
 
 # The flows ------------------------------------------------------------------------------------
@@ -1209,24 +1223,28 @@ def _openxc7(job: _Job) -> FlowResult:
         out,
     )
     placed = nextpnr_resources(text)
-    check_part(nextpnr_part_use(placed), "nextpnr-xilinx (placed)", job.log)
-    resources.update(placed)
+    check_part(nextpnr_part_use(placed), "nextpnr-xilinx (placed)", job.log, NEXTPNR_PART_KEYS)
+    resources.update({k: n for k, n in placed.items() if n})
     return FlowResult(timing, crossings, inputs, resources)
 
 
-_N_UTIL = re.compile(
-    r"^Info:\s+(?P<bel>\w+):\s+(?P<used>\d+)/\s*(?P<total>\d+)\s+\d+%", re.MULTILINE
-)
+_N_UTIL_HEADER = "Info: Device utilisation:"
+_N_UTIL = re.compile(r"^Info:\s+(?P<bel>\w+):\s+(?P<used>\d+)/\s*(?P<total>\d+)\s+\d+%\s*$")
 
 
 def nextpnr_resources(text: str) -> dict[str, int]:
-    """nextpnr-xilinx's device utilisation: each bel type in use, keyed `pnr:<bel>`."""
-    start = text.rfind("Info: Device utilisation:")
+    """nextpnr-xilinx's device utilisation (its last report): every bel type it lists, 0
+    included, keyed `pnr:<bel>`; the block is read to its end. Empty when there is none."""
+    start = text.rfind(_N_UTIL_HEADER)
     if start < 0:
         return {}
-    block = text[start : start + 4000]
-    used = ((m["bel"], int(m["used"])) for m in _N_UTIL.finditer(block))
-    return {f"pnr:{bel}": n for bel, n in used if n}
+    out: dict[str, int] = {}
+    for line in text[start:].splitlines()[1:]:
+        m = _N_UTIL.match(line)
+        if m is None:
+            break
+        out[f"pnr:{m['bel']}"] = int(m["used"])
+    return out
 
 
 # Vivado ------------------------------------------------------------------------------------
