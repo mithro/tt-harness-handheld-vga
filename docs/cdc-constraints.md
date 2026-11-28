@@ -13,16 +13,28 @@ docstring of [`cdc.py`](../tt_harness/core/cdc.py). The two flows are
 [openXC7](https://github.com/openXC7) (synthesis by [Yosys](https://github.com/YosysHQ/yosys));
 installing them is in [`docs/toolchains.md`](toolchains.md).
 
-- `set_max_delay -datapath_only` from each `hold` register to its `dst` register:
-  - the sys -> project buses (`ctl_x`, `buttons_x`, `cmd_x`, `vga_settings_x`): at most the
-    project period (15.15 ns at 66 MHz);
-  - the project -> sys buses (`rep_x`, `vga_timing_x`, `sevenseg_x`): at most 20 ns.
-- The same bound from each `req`, `ack_o`, single-bit synchroniser source and `LOCKED` to its
-  first synchroniser flop.
-- `rst_req` to the `FDCE` `CLR` pins: max-delay, or a false path on those pins only.
+The registers are marked in the netlist where they are made (`tt_cdc` = `source` or
+`sync`, [`cdc.py`](../tt_harness/core/cdc.py) "The named registers, marked in the netlist"),
+and the demo build ([`tt_harness/demo_build.py`](../tt_harness/demo_build.py)) reads the
+marks; neither keeps a second list of names.
+
+- `set_max_delay -datapath_only` of one period of the faster of `sys` and `project`
+  (`demo_build.budget_ns`: 20 ns for a project clock up to 50 MHz), in both directions:
+  - from each `hold` register to its `dst` register;
+  - from each `req`, `ack_o` and single-bit synchroniser source to its first synchroniser
+    flop;
+  - from `rst_req` to the `FDCE` `CLR` pins.
+- `LOCKED` is an output of the MMCM with no clock: no tool times it, and it reaches only
+  synchronisers ([`slot.py`](../tt_harness/core/slot.py),
+  [`clocking.py`](../tt_harness/core/clocking.py)).
+- In [openXC7](https://github.com/openXC7), which has no `set_max_delay`: nextpnr-xilinx's
+  worst data-path delay of each clock pair is checked against the same budget.
+- Every other path between `sys` and `project` fails the build, in both flows.
+- `osc` (the 100 MHz oscillator) clocks only the divider that makes `sys`: `osc` and `sys`
+  are related, their paths are timed at the real edge spacing, and they are not a crossing.
 - The framebuffer (`Framebuffer` in `vga.py`, written in `project`, read in `sys`) must be
   block RAM, whose two ports are clocked separately: in distributed RAM the read would be
-  an unsynchronised path from `project`. Check the utilisation report.
+  an unsynchronised path from `project`, which the crossing check refuses.
 - Never `set_clock_groups` or a blanket false path: they override max-delay.
 - `ASYNC_REG` on every synchroniser pair and on both reset flops.
 - No `SRL16` / `SRLC32` on any crossing, in either flow
@@ -36,6 +48,10 @@ installing them is in [`docs/toolchains.md`](toolchains.md).
   - [`vivado_tcl`](../tt_harness/input_gate.py) on the design routed by
     [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html), read
     by [`parse_vivado`](../tt_harness/input_gate.py);
-  - two negative builds per flow that must be rejected: `pin_ena` from a `sys` register, and
-    a LUT on `rst_req` -> `CLR`;
-  - the cross-domain path report lists only the held buses and the synchroniser inputs.
+  - two cases per flow that must be rejected: `pin_ena` from a `sys` register, and a LUT on
+    `rst_req` -> `CLR` (saved-report tests in
+    [`tests/test_demo_build.py`](../tests/test_demo_build.py) and
+    [`tests/test_input_gate.py`](../tests/test_input_gate.py));
+  - the cross-domain path report lists only the held buses and the synchroniser inputs
+    (`demo_build.netlist_crossings` on the Yosys netlist, and every endpoint of each clock
+    pair in Vivado).

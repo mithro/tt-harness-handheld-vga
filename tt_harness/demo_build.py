@@ -96,6 +96,12 @@ NEXTPNR_SEEDS = 3
 CLOCK_TOLERANCE = Fraction(1, 1000)  # 0.1%
 OSC, SYS, PROJECT = "osc", "sys", "project"
 DOMAINS = (OSC, SYS, PROJECT)
+# `sys` is made from `osc` (a divider): their paths are synchronous, timed by the tools at
+# the real edge spacing, and are not crossings. Every other pair of domains is.
+SYNCHRONOUS = frozenset({OSC, SYS})
+# `osc` clocks only the divider, whose output pin is the `sys` clock: it may have no data
+# paths of its own (Vivado does not start one at a clock's source pin).
+MAY_HAVE_NO_PATHS = (OSC,)
 # How far a tool's figure for a clock may be from the setting's: Vivado prints periods to
 # three decimals (ns), nextpnr frequencies to two (MHz).
 PERIOD_SLACK_NS = 1e-3
@@ -257,8 +263,14 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             raise ProjectClockError(
                 f"Vivado: clock {name} has period {period} ns, not {want[name]:.4f} ns", log
             )
+        if (wns is None) != (whs is None):
+            raise TimingError(f"Vivado: clock {name} has only one of setup and hold paths", log)
         if wns is None or whs is None:
-            raise TimingError(f"Vivado: clock {name} has no setup or hold paths of its own", log)
+            if name not in MAY_HAVE_NO_PATHS:
+                raise TimingError(
+                    f"Vivado: clock {name} has no setup or hold paths of its own", log
+                )
+            continue
         timing[name] = TimingDomain(
             constraint_mhz=1000.0 / period,
             achieved_mhz=1000.0 / (period - wns),
@@ -275,11 +287,16 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
         raise TimingError("Vivado: the crossing report is incomplete (no end line)", log)
     budget = budget_ns(achieved)
     rows, counts, worst = [], {}, {}
+    synchronous: dict[str, tuple[float, float]] = {}
     for m in _V_CROSS.finditer(text):
-        rows.append((m["a"], m["b"], m["start"], m["srole"], m["end"], m["erole"]))
         key = f"{m['a']}->{m['b']}"
+        req, slack = float(m["req"]), float(m["slack"])
+        if {m["a"], m["b"]} == SYNCHRONOUS:
+            if key not in synchronous or slack < synchronous[key][0]:
+                synchronous[key] = (slack, req)
+            continue
+        rows.append((m["a"], m["b"], m["start"], m["srole"], m["end"], m["erole"]))
         counts[key] = counts.get(key, 0) + 1
-        req = float(m["req"])
         marked = m["srole"] == cdc.CDC_SOURCE and m["erole"] == cdc.CDC_SYNC
         if marked and abs(req - budget) > PERIOD_SLACK_NS:
             raise TimingError(
@@ -287,11 +304,11 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
                 f"{req} ns, not the budget {budget:.3f} ns",
                 log,
             )
-        slack = float(m["slack"])
         if key not in worst or slack < worst[key][0]:
             worst[key] = (slack, req)
     for m in _V_UNMARKED.finditer(text):
-        rows.append((m["a"], m["b"], m["start"], NONE_ROLE, m["end"], "?"))
+        if {m["a"], m["b"]} != SYNCHRONOUS:
+            rows.append((m["a"], m["b"], m["start"], NONE_ROLE, m["end"], "?"))
     offenders = _cross_offenders(rows)
     if offenders:
         raise CrossingError(
@@ -305,6 +322,15 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             achieved_mhz=None,
             met=slack >= 0,
             kind="cross",
+            setup_slack_ns=slack,
+            requirement_ns=req,
+        )
+    for key, (slack, req) in sorted(synchronous.items()):
+        timing[key] = TimingDomain(
+            constraint_mhz=1000.0 / req,
+            achieved_mhz=None,
+            met=slack >= 0,
+            kind="sys",
             setup_slack_ns=slack,
             requirement_ns=req,
         )
@@ -430,13 +456,18 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
         key = f"{ends[0]}->{ends[1]}"
         worst[key] = max(worst.get(key, 0.0), float(m["delay"]))
     for key, delay in sorted(worst.items()):
+        a, b = key.split("->")
+        # A synchronous pair (`sys` made from `osc`) within one period of the faster clock;
+        # a crossing within the budget.
+        synchronous = {a, b} == SYNCHRONOUS
+        limit = 1000.0 / max(want[a], want[b]) if synchronous else budget
         timing[key] = TimingDomain(
-            constraint_mhz=1000.0 / budget,
+            constraint_mhz=1000.0 / limit,
             achieved_mhz=None,
-            met=delay <= budget,
-            kind="cross",
-            setup_slack_ns=budget - delay,
-            requirement_ns=budget,
+            met=delay <= limit,
+            kind="sys" if synchronous else "cross",
+            setup_slack_ns=limit - delay,
+            requirement_ns=limit,
         )
     failed = sorted(k for k, d in timing.items() if not d.met)
     if failed:
@@ -1118,12 +1149,13 @@ _N_UTIL = re.compile(
 
 
 def nextpnr_resources(text: str) -> dict[str, int]:
-    """nextpnr-xilinx's device utilisation (bels used), keyed `pnr:<bel>`."""
+    """nextpnr-xilinx's device utilisation: each bel type in use, keyed `pnr:<bel>`."""
     start = text.rfind("Info: Device utilisation:")
     if start < 0:
         return {}
     block = text[start : start + 4000]
-    return {f"pnr:{m['bel']}": int(m["used"]) for m in _N_UTIL.finditer(block)}
+    used = ((m["bel"], int(m["used"])) for m in _N_UTIL.finditer(block))
+    return {f"pnr:{bel}": n for bel, n in used if n}
 
 
 # Vivado ------------------------------------------------------------------------------------
@@ -1189,6 +1221,7 @@ proc tt_role {{pin}} {{
 }}
 foreach a [get_clocks] {{ foreach b [get_clocks] {{
     if {{$a eq $b}} {{ continue }}
+    set pair [lsort [list [get_property NAME $a] [get_property NAME $b]]]
     foreach p [get_timing_paths -from $a -to $b -max_paths 100000 -nworst 1] {{
         set s [get_property STARTPOINT_PIN $p]
         set e [get_property ENDPOINT_PIN $p]
@@ -1198,9 +1231,11 @@ foreach a [get_clocks] {{ foreach b [get_clocks] {{
         if {{$req eq ""}} {{ set req inf }}
         puts "tt-harness cross: $a -> $b start [get_cells -of $s] role [tt_role $s] end [get_cells -of $e] role [tt_role $e] slack $slack requirement $req"
     }}
+    if {{$pair eq [lsort {{{synchronous}}}]}} {{ continue }}
+    # Clock pins, not cells: a block RAM's other port is on another clock.
     set others {{}}
-    foreach c [all_registers -clock $a] {{
-        if {{[get_property -quiet {cdc_attr} $c] ne "{source}"}} {{ lappend others $c }}
+    foreach p [all_registers -clock $a -clock_pins] {{
+        if {{[get_property -quiet {cdc_attr} [get_cells -of $p]] ne "{source}"}} {{ lappend others $p }}
     }}
     if {{[llength $others]}} {{
         foreach p [get_timing_paths -from $others -to $b -max_paths 1000 -nworst 1] {{
@@ -1210,6 +1245,12 @@ foreach a [get_clocks] {{ foreach b [get_clocks] {{
 }}}}
 puts "tt-harness cross: end"
 """
+
+
+def vivado_facts() -> str:
+    return VIVADO_FACTS.format(
+        cdc_attr=cdc.CDC_ATTR, source=cdc.CDC_SOURCE, synchronous=" ".join(sorted(SYNCHRONOUS))
+    )
 
 
 def vivado_constraints(achieved: Fraction) -> str:
@@ -1283,7 +1324,7 @@ def _vivado_script(job: _Job, files: list[Path], dirs: list[Path]) -> Path:
                     "report_timing_summary -max_paths 10 -report_unconstrained "
                     f"-file {{{out / 'timing.rpt'}}}"
                 ),
-                VIVADO_FACTS.format(cdc_attr=cdc.CDC_ATTR, source=cdc.CDC_SOURCE),
+                vivado_facts(),
                 f"write_checkpoint -force {{{out / (job.top + '.dcp')}}}",
                 f"write_bitstream -force {{{job.unchecked_bit}}}",
             ]

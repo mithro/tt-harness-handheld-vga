@@ -137,7 +137,7 @@ def test_unconstrained_domain_fails() -> None:
     # Vivado: a check_timing item, a missing clock, a crossing not at the budget.
     facts = _text("vivado-facts.log") + "\n" + _text("vivado-check-timing.rpt")
     timing, _ = demo_build.parse_vivado(facts, DVD_ACHIEVED, LOG)
-    assert {"osc", "sys", "project"} <= set(timing)
+    assert {"sys", "project", "sys->osc", "sys->project", "project->sys"} <= set(timing)
     with pytest.raises(TimingError, match="unconstrained: Vivado check_timing"):
         demo_build.parse_vivado(
             re.sub(r"checking no_clock \(0\)", "checking no_clock (3)", facts),
@@ -313,7 +313,7 @@ def _check(result: demo_build.DemoBuildResult, clock_hz: int) -> None:
     assert result.bitstream.is_file()
     assert result.clock_hz == clock_hz
     assert abs(result.achieved_clock_hz - clock_hz) <= Fraction(clock_hz, 1000)
-    assert {"osc", "sys", "project", "sys->project", "project->sys"} <= set(result.timing)
+    assert {"sys", "project", "sys->project", "project->sys"} <= set(result.timing)
     assert all(d.met for d in result.timing.values())
     assert "CLKFBOUT" in result.feedback_source
     assert {p for p, _ in result.input_drivers} == {"ui_in", "uio_in", "ena", "rst_n"}

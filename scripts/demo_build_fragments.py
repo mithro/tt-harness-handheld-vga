@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Cut the demo build's saved report fragments from two real build directories.
+
+    uv run python scripts/demo_build_fragments.py VIVADO_OUT OPENXC7_OUT
+
+Both are `tt_harness.demo_build.build` output directories of the same design (the tests'
+is dvd_screensaver at 25.175 MHz). Writes, under `tests/data/demo_build/`:
+
+- `vivado-facts.log`: the `tt-harness` lines of the Vivado run (`VIVADO_FACTS`);
+- `vivado-check-timing.rpt`, `vivado-project-inputs.rpt`, `vivado-utilization.rpt`: the
+  run's reports, unchanged;
+- `nextpnr.log`: the pre-pack script's `tt-harness clock:` lines and nextpnr's timing and
+  utilisation report lines (`Info: Max frequency`, `Info: Max delay`, `Info: Routing
+  complete.`, the `Device utilisation` block), in their order;
+- `yosys-utilization.txt`: Yosys's `stat`, unchanged;
+- `yosys-project-inputs.json`: the Yosys netlist cut to what the input gate reads (each
+  project input's driver, its clock chain back to its source, and the driver of a reset
+  flop's clear), with the names of the nets on those cells;
+- `dvd-top-instance.v`: the generated top's project instance and the `assign`s of its input
+  nets.
+
+Local paths are not in any of them except the Vivado reports' headers, which are cut.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+from tt_harness import input_gate
+from tt_harness.boards import arty_demo
+from tt_harness.core.slot import PROJECT_INSTANCE
+
+OUT = Path(__file__).resolve().parent.parent / "tests" / "data" / "demo_build"
+FACT = re.compile(r"^tt-harness (clock|slack|mmcm|project clock net|cross|constraint)\b")
+NEXTPNR = re.compile(
+    r"^(tt-harness clock: domain |Info: Max frequency for clock|Info: Max delay |"
+    r"Info: Routing complete\.|Info: Device utilisation:|Info: \t\s*\w+:\s+\d+/)"
+)
+
+
+def _report(path: Path) -> str:
+    """A Vivado report without its header (tool version, date, host, command)."""
+    lines = path.read_text().splitlines()
+    body = [ln for ln in lines if not re.match(r"^\| (Tool Version|Date|Host|Command)\b", ln)]
+    return "\n".join(body) + "\n"
+
+
+def _slim_netlist(netlist: dict, nets: dict[str, str]) -> dict:
+    module = netlist["modules"][arty_demo.TOP]
+    cells = module["cells"]
+    driver = {}
+    for name, cell in cells.items():
+        for port, direction in cell.get("port_directions", {}).items():
+            if direction == "output":
+                for bit in cell["connections"].get(port, []):
+                    driver[bit] = name
+    keep: set[str] = set()
+
+    def walk_clock(bit) -> None:
+        for _ in range(input_gate.MAX_CLOCK_HOPS + 1):
+            name = driver.get(bit)
+            if name is None or name in keep:
+                return
+            keep.add(name)
+            cell = cells[name]
+            if cell["type"] not in input_gate.CLOCK_BUFFERS:
+                return
+            bit = cell["connections"].get("I", [None])[0]
+
+    for net_name in nets.values():
+        for bit in module["netnames"][net_name]["bits"]:
+            name = driver.get(bit)
+            if name is None:
+                continue
+            keep.add(name)
+            cell = cells[name]
+            if cell["connections"].get("C"):
+                walk_clock(cell["connections"]["C"][0])
+            pin = input_gate.ASYNC_PINS.get(cell["type"])
+            if pin and cell["connections"].get(pin):
+                clear = driver.get(cell["connections"][pin][0])
+                if clear is not None:
+                    keep.add(clear)
+    bits = {b for name in keep for conn in cells[name]["connections"].values() for b in conn} | {
+        b for n in nets.values() for b in module["netnames"][n]["bits"]
+    }
+    return {
+        "comment": "Yosys netlist of arty_demo cut by scripts/demo_build_fragments.py",
+        "modules": {
+            arty_demo.TOP: {
+                "ports": {
+                    n: {"direction": p["direction"], "bits": p["bits"]}
+                    for n, p in module["ports"].items()
+                },
+                "netnames": {
+                    n: {"bits": v["bits"]}
+                    for n, v in module["netnames"].items()
+                    if bits.intersection(v["bits"])
+                },
+                "cells": {
+                    name: {
+                        "type": cells[name]["type"],
+                        "parameters": {
+                            k: v
+                            for k, v in cells[name].get("parameters", {}).items()
+                            if k.startswith("IS_") and k.endswith("_INVERTED")
+                        },
+                        "port_directions": cells[name]["port_directions"],
+                        "connections": cells[name]["connections"],
+                    }
+                    for name in sorted(keep)
+                },
+            }
+        },
+    }
+
+
+def _instance(top_v: str, nets: dict[str, str]) -> str:
+    block = re.search(
+        rf"^\w+\s+{re.escape(PROJECT_INSTANCE)}\s*\(.*?^\);\n", top_v, re.MULTILINE | re.DOTALL
+    )
+    assert block, "no project instance"
+    assigns = [
+        ln
+        for ln in top_v.splitlines()
+        if re.match(rf"^assign ({'|'.join(map(re.escape, nets.values()))}) = ", ln)
+    ]
+    return "// Cut from the generated arty_demo.v (scripts/demo_build_fragments.py).\n" + (
+        "\n".join(assigns) + "\n\n" + block.group(0)
+    )
+
+
+def main() -> int:
+    vivado, openxc7 = (Path(a) for a in sys.argv[1:3])
+    OUT.mkdir(parents=True, exist_ok=True)
+    vlog = (vivado / "build.log").read_text().splitlines()
+    (OUT / "vivado-facts.log").write_text("\n".join(ln for ln in vlog if FACT.match(ln)) + "\n")
+    for name in ("check_timing.rpt", "project-inputs.rpt", "utilization.rpt"):
+        target = OUT / f"vivado-{name.replace('_', '-')}"
+        text = (vivado / name).read_text()
+        target.write_text(_report(vivado / name) if text.startswith("Copyright") else text)
+    olog = (openxc7 / "build.log").read_text().splitlines()
+    (OUT / "nextpnr.log").write_text("\n".join(ln for ln in olog if NEXTPNR.match(ln)) + "\n")
+    (OUT / "yosys-utilization.txt").write_text((openxc7 / "utilization-yosys.txt").read_text())
+    top_v = (openxc7 / "litex" / "gateware" / f"{arty_demo.TOP}.v").read_text()
+    nets = input_gate.input_nets(top_v, PROJECT_INSTANCE)
+    netlist = json.loads((openxc7 / f"{arty_demo.TOP}.json").read_text())
+    slim = _slim_netlist(netlist, nets)
+    (OUT / "yosys-project-inputs.json").write_text(
+        json.dumps(slim, indent=1, sort_keys=True) + "\n"
+    )
+    (OUT / "dvd-top-instance.v").write_text(_instance(top_v, nets))
+    for path in sorted(OUT.iterdir()):
+        print(f"{path.name}: {path.stat().st_size} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
