@@ -5,6 +5,8 @@ and net names of `tests/data/demo_build/nextpnr.log`), and Vivado's stopped-cloc
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tt_harness import demo_scripts
@@ -18,9 +20,11 @@ class Pairs(dict):
 
 
 class Net:
-    def __init__(self, name: str, driver: Cell | None) -> None:
+    def __init__(self, name: str, driver: Cell | None, port: str = "O") -> None:
         self.name = name
-        self.driver = None if driver is None else type("PortRef", (), {"cell": driver})()
+        self.driver = (
+            None if driver is None else type("PortRef", (), {"cell": driver, "port": port})()
+        )
 
 
 class Port:
@@ -33,6 +37,7 @@ class Cell:
         self.name = name
         self.type = type_
         self.ports = Pairs()
+        self.params = Pairs()
 
 
 class Ctx:
@@ -105,6 +110,46 @@ def test_the_prepack_script_refuses_an_unconstrained_clock_net() -> None:
         _run(ctx, 25.174825174825173)
 
 
+def _derived(ctx: Ctx, clock: Net, falling_user: bool = False) -> Net:
+    """dottee's clock: `vsync_reg` on `clock`, whose output clocks two flops."""
+    root = ctx.cell("vsync_reg", "FDRE")
+    root.ports["C"] = Port(clock)
+    vsync = Net("vsync", root, "Q")
+    root.ports["Q"] = Port(vsync)
+    _flop(ctx, "frame_counter_a", vsync)
+    _flop(ctx, "frame_counter_b", vsync)
+    if falling_user:
+        ctx.cells["frame_counter_b"].params["IS_C_INVERTED"] = "1"
+    return vsync
+
+
+def test_the_prepack_script_constrains_a_clock_derived_from_the_project_clock() -> None:
+    ctx, nets = _dvd(running=True)
+    _derived(ctx, nets["project"])
+    printed = _run(ctx, 25.0)
+    assert ctx.clocks["vsync"] == 25.0
+    assert "tt-harness clock root: vsync" in printed
+    assert "tt-harness clock contributor: vsync FDRE project rising direct no-async" in printed
+    assert "tt-harness project clock users: net 'project_clk' rising 1 falling 0" in printed
+    line = next(ln for ln in printed if ln.startswith("tt-harness clock: domain project_clk0 "))
+    assert "net 'vsync' 25.0 MHz (root driven by FDRE rising 2 falling 0)" in line
+    # Users on both edges: constrained at twice the frequency, as the compare build does.
+    ctx, nets = _dvd(running=True)
+    _derived(ctx, nets["project"], falling_user=True)
+    printed = _run(ctx, 25.0)
+    assert ctx.clocks["vsync"] == 50.0
+    assert any(
+        "domain project_clk0 net 'vsync' 50.0 MHz" in ln and "half-cycle" in ln for ln in printed
+    )
+
+
+def test_the_prepack_script_reports_a_root_on_sys_for_the_classifier_to_refuse() -> None:
+    ctx, nets = _dvd(running=True)
+    _derived(ctx, nets["sys"])
+    printed = _run(ctx, 25.0)
+    assert "tt-harness clock contributor: vsync FDRE sys rising direct no-async" in printed
+
+
 def test_the_prepack_script_with_the_project_clock_stopped() -> None:
     # No MMCM: osc and sys only; a flop on the constant clock (GND) is not a clock net.
     ctx, _nets = _dvd(running=False)
@@ -118,10 +163,45 @@ def test_the_prepack_script_with_the_project_clock_stopped() -> None:
 
 
 def test_vivado_constraints_with_the_project_clock_stopped() -> None:
-    stopped = demo_scripts.vivado_constraints(None)
-    running = demo_scripts.vivado_constraints(20.0)
+    stopped = demo_scripts.vivado_constraints(None, None, Path("/out"))
+    running = demo_scripts.vivado_constraints(20.0, 40.0, Path("/out"))
     assert "create_clock -name osc" in stopped and "create_generated_clock -name sys" in stopped
     assert "-name project" not in stopped and "set_max_delay" not in stopped
     assert "the project clock is stopped, but found $mmcm" in stopped
     assert "create_generated_clock -name project" in running
     assert "set_max_delay -datapath_only 20.000" in running
+
+
+def test_vivado_constraints_derive_clocks_from_the_project_clock_with_the_compare_code() -> None:
+    import sys
+
+    from tt_harness import project_clocks
+
+    tcl = demo_scripts.vivado_constraints(20.0, 39.722, Path("/out"))
+    # The roots are collected by project_clocks' own script, with `project` as the
+    # reference clock on the gated buffer's output, after the project clock exists.
+    roots = project_clocks.vivado_roots_tcl(
+        Path("/out/clock-roots.txt"), "project", "$tt_project_pin", "sys"
+    )
+    assert roots in tcl
+    assert tcl.index("create_generated_clock -name project") < tcl.index(roots)
+    script = Path(project_clocks.__file__)
+    exec_line = (
+        f"exec /usr/bin/env -i {{{sys.executable}}} -I {{{script}}} {{/out/clock-roots.txt}} "
+        "{/out/project-clocks.tcl} $tt_project_pin 39.722 project\n"
+    )
+    assert exec_line in tcl
+    assert tcl.index(exec_line) < tcl.index("source {/out/project-clocks.tcl}")
+    # The crossings are bounded between sys and every clock of the project family, after
+    # those clocks exist.
+    assert "foreach f [get_clocks -quiet {project project_clk*}]" in tcl
+    assert tcl.index("source {/out/project-clocks.tcl}") < tcl.index("foreach f [get_clocks")
+    assert "set_false_path" not in tcl and "set_clock_groups" not in tcl
+
+
+def test_vivado_facts_skip_the_unmarked_check_only_within_the_project_family() -> None:
+    facts = demo_scripts.vivado_facts(frozenset({"osc", "sys"}))
+    assert 'return [expr {$name eq "project" || [string match "project_clk*" $name]}]' in facts
+    assert "if {[tt_family $a] && [tt_family $b]} { continue }" in facts
+    # Every pair's paths are still printed first, the family's included.
+    assert facts.index('puts "tt-harness cross: $a -> $b start') < facts.index("tt_family $a]")

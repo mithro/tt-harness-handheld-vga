@@ -108,6 +108,7 @@ from pathlib import Path
 from tt_harness import __version__, input_gate, mmcm_fasm, pool, prescreen, tools, verilate
 from tt_harness import build as compare_build
 from tt_harness import clock_build as cb
+from tt_harness import project_clocks as pc
 from tt_harness.boards import arty_demo
 from tt_harness.build import (
     CHIPDB,
@@ -343,6 +344,11 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
     if bad:
         raise TimingError(f"unconstrained: Vivado check_timing reports {bad}", log)
     want = {d: 1000.0 / mhz for d, mhz in expected_mhz(achieved).items()}
+    roots = _vivado_roots(text, achieved, log)
+    for name, root in roots.items():
+        # `register`: -edges {1 3 5} of the project clock, twice its period; `derived`:
+        # -divide_by 1, its period (`project_clocks.vivado_constraints`).
+        want[name] = want[PROJECT] * (2 if root.classified.kind == pc.REGISTER else 1)
     clocks = {m["name"]: (float(m["period"]), m["gen"] == "1") for m in _V_CLOCK.finditer(text)}
     slacks: dict[tuple[str, str], float | None] = {}
     for m in _V_SLACK.finditer(text):
@@ -371,9 +377,10 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             constraint_mhz=1000.0 / period,
             achieved_mhz=1000.0 / (period - wns),
             met=wns >= 0 and whs >= 0,
-            kind="project" if name == PROJECT else "sys",
+            kind="project" if in_project_family(name) else "sys",
             setup_slack_ns=wns,
             hold_slack_ns=whs,
+            **(roots[name].fields() if name in roots else {}),
         )
     missing = [d for d in want if d not in clocks]
     if missing:
@@ -385,9 +392,17 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
         raise TimingError("Vivado: the crossing report is incomplete (no end line)", log)
     rows, counts, worst = [], {}, {}
     synchronous: dict[str, tuple[float, float]] = {}
+    family: dict[str, tuple[float, float]] = {}
     for m in _V_CROSS.finditer(text):
         key = f"{m['a']}->{m['b']}"
         req, slack = float(m["req"]), float(m["slack"])
+        if in_project_family(m["a"]) and in_project_family(m["b"]):
+            # Timed by the clocks' waveforms and project_clocks' bounds, not a crossing.
+            if req == float("inf"):
+                raise TimingError(f"unconstrained: {key} {m['start']} -> {m['end']}", log)
+            if key not in family or slack < family[key][0]:
+                family[key] = (slack, req)
+            continue
         if {m["a"], m["b"]} == SYNCHRONOUS:
             if key not in synchronous or slack < synchronous[key][0]:
                 synchronous[key] = (slack, req)
@@ -429,6 +444,15 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             achieved_mhz=None,
             met=slack >= 0,
             kind="sys",
+            setup_slack_ns=slack,
+            requirement_ns=req,
+        )
+    for key, (slack, req) in sorted(family.items()):
+        timing[key] = TimingDomain(
+            constraint_mhz=1000.0 / req,
+            achieved_mhz=None,
+            met=slack >= 0,
+            kind="project",
             setup_slack_ns=slack,
             requirement_ns=req,
         )
@@ -489,6 +513,136 @@ _N_DELAY = re.compile(
 _N_ROUTED = "Info: Routing complete."
 
 
+# Clocks the project derives from its own flip-flops (roots) --------------------------------
+
+
+# A root's domain: `tt_harness.project_clocks.clock_name`, numbered in the order the tool's
+# script found them.
+_ROOT_DOMAIN = re.compile(r"^project_clk\d+$")
+
+
+def in_project_family(domain: str) -> bool:
+    """`project` and every clock the project derives from it: one family, timed as the
+    compare build times pclk and its project clocks; never a crossing among themselves."""
+    return domain == PROJECT or bool(_ROOT_DOMAIN.match(domain))
+
+
+@dataclass(frozen=True)
+class Root:
+    """A clock the project derives from the project clock, and where its edges can fall."""
+
+    source: str  # the root: Vivado's pin, nextpnr's net
+    classified: pc.Classified
+    falling_users: bool = False  # openXC7: cells on its falling edge
+    half_cycle: bool = False  # openXC7: cells on both edges (constrained at twice)
+
+    def fields(self) -> dict:
+        """The `TimingDomain` fields of its domain."""
+        c = self.classified
+        return {
+            "root_kind": c.kind,
+            "root_reason": c.reason,
+            "root_gate_of": c.gate_of,
+            "half_cycle": self.half_cycle,
+        }
+
+
+def classify_roots(text: str, sources: dict[str, str], log: Path) -> dict[str, pc.Classified]:
+    """Each root domain's class (`project_clocks.classify`, the reference clock `project`)
+    from the facts in `text`. `TimingError` unless the facts are for exactly these roots and
+    every one is signed off: an unclassified root's timing would be an assumption."""
+    facts = pc.classify(pc.parse_roots(text), PROJECT)
+    if sorted(facts) != sorted(sources.values()):
+        raise TimingError(
+            f"unconstrained: the clocks the project makes ({sorted(sources.values())}) are not "
+            f"the ones the facts describe ({sorted(facts)})",
+            log,
+        )
+    out = {}
+    for domain, source in sources.items():
+        found = facts[source]
+        if not found.signed_off:
+            raise TimingError(
+                f"unconstrained: {domain}, the clock {source} the project makes, is "
+                f"{found.kind}: {found.reason}",
+                log,
+            )
+        out[domain] = found
+    return out
+
+
+def family_budget_ns(
+    achieved: Fraction, roots: Iterable[Root | None], project_falling: bool
+) -> float:
+    """The budget of a path between two clocks of the project family, as the compare build
+    budgets one between pclk and a project clock: one project period, or half of it when
+    either clock has a falling-edge user or is not of the `register` class."""
+    period = float(Fraction(10**9) / Fraction(achieved))
+    half = project_falling or any(
+        r is not None and (r.falling_users or r.classified.kind != pc.REGISTER) for r in roots
+    )
+    return period / 2 if half else period
+
+
+_N_ROOT = re.compile(
+    r"^tt-harness clock: domain (?P<domain>project_clk\d+) net '(?P<net>.*)' [\d.]+ MHz "
+    r"\(root driven by \S+ rising (?P<rise>\d+) falling (?P<fall>\d+)(?P<half> half-cycle)?\)",
+    re.MULTILINE,
+)
+_N_PROJECT_USERS = re.compile(
+    r"^tt-harness project clock users: net '.*' rising \d+ falling (?P<fall>\d+)$", re.MULTILINE
+)
+
+
+def _nextpnr_roots(text: str, achieved: Fraction, log: Path) -> dict[str, Root]:
+    found = {m["domain"]: m for m in _N_ROOT.finditer(text)}
+    if found and not achieved:
+        raise TimingError(
+            f"nextpnr: clocks made from a stopped project clock: {sorted(found)}", log
+        )
+    classes = classify_roots(text, {d: m["net"] for d, m in found.items()}, log)
+    return {
+        d: Root(m["net"], classes[d], int(m["fall"]) > 0, bool(m["half"])) for d, m in found.items()
+    }
+
+
+# `project_clocks.vivado_constraints`'s line for each clock it writes, in the order of the
+# roots in the facts (`$tt_root(<n>)`).
+_V_ROOT_CLOCK = re.compile(
+    r"^tt-harness project clock: (?P<name>\S+) on \$tt_root\((?P<index>\d+)\) kind \S+$",
+    re.MULTILINE,
+)
+
+
+def _vivado_roots(text: str, achieved: Fraction, log: Path) -> dict[str, Root]:
+    found = list(_V_ROOT_CLOCK.finditer(text))
+    if found and not achieved:
+        raise TimingError(
+            f"Vivado: clocks made from a stopped project clock: {[m['name'] for m in found]}",
+            log,
+        )
+    order = list(pc.parse_roots(text))
+    sources = {}
+    for m in found:
+        index = int(m["index"])
+        if index >= len(order):
+            raise TimingError(f"Vivado: {m['name']} is on root {index}, which has no facts", log)
+        sources[m["name"]] = order[index]
+    classes = classify_roots(text, sources, log)
+    return {name: Root(sources[name], classes[name]) for name in sources}
+
+
+def _nextpnr_project_falling(text: str, log: Path) -> bool:
+    """Whether the project clock has falling-edge users (the pre-pack script's line), for a
+    pair in the project family."""
+    lines = _N_PROJECT_USERS.findall(text)
+    if len(lines) != 1:
+        raise TimingError(
+            f"nextpnr: expected one project clock users line, found {len(lines)}", log
+        )
+    return int(lines[0]) > 0
+
+
 def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingDomain]:
     """Timing per clock and per crossing pair from a nextpnr-xilinx log (the post-route
     report) and the pre-pack script's `tt-harness clock:` lines.
@@ -499,6 +653,9 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
     was constrained at another frequency than the setting's.
     """
     want = expected_mhz(achieved)
+    roots = _nextpnr_roots(text, achieved, log)
+    for domain, root in roots.items():
+        want[domain] = want[PROJECT] * (2 if root.half_cycle else 1)
     nets: dict[str, str] = {}
     for m in _N_CLOCK.finditer(text):
         domain, mhz = m["domain"], float(m["mhz"])
@@ -545,9 +702,10 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
             constraint_mhz=target,
             achieved_mhz=got,
             met=m["verdict"] == "PASS" and got >= target,
-            kind="project" if domain == PROJECT else "sys",
+            kind="project" if in_project_family(domain) else "sys",
             setup_slack_ns=1000.0 / target - 1000.0 / got,
             requirement_ns=1000.0 / target,
+            **(roots[domain].fields() if domain in roots else {}),
         )
         if previous is None or (d.setup_slack_ns or 0) < (previous.setup_slack_ns or 0):
             timing[domain] = d  # the project clock has two nets: its BUFG and its BUFGCE
@@ -580,14 +738,23 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
     for key, delay in sorted(worst.items()):
         a, b = key.split("->")
         # A synchronous pair (`sys` made from `osc`) within one period of the faster clock;
+        # a pair in the project family as the compare build budgets it (`family_budget_ns`);
         # a crossing within the budget.
         synchronous = {a, b} == SYNCHRONOUS
-        limit = 1000.0 / max(want[a], want[b]) if synchronous else _budget(achieved, log)
+        family = in_project_family(a) and in_project_family(b)
+        if synchronous:
+            limit = 1000.0 / max(want[a], want[b])
+        elif family:
+            limit = family_budget_ns(
+                achieved, [roots.get(a), roots.get(b)], _nextpnr_project_falling(text, log)
+            )
+        else:
+            limit = _budget(achieved, log)
         timing[key] = TimingDomain(
             constraint_mhz=1000.0 / limit,
             achieved_mhz=None,
             met=delay <= limit,
-            kind="sys" if synchronous else "cross",
+            kind="sys" if synchronous else "project" if family else "cross",
             setup_slack_ns=limit - delay,
             requirement_ns=limit,
         )
@@ -1065,7 +1232,14 @@ def nextpnr_resources(text: str) -> dict[str, int]:
 def _vivado_script(job: _Job, files: list[Path], dirs: list[Path]) -> Path:
     out = job.out_dir
     constraints = out / "constraints.tcl"
-    constraints.write_text(vivado_constraints(budget_ns(job.achieved) if job.achieved else None))
+    running = bool(job.achieved)
+    constraints.write_text(
+        vivado_constraints(
+            budget_ns(job.achieved) if running else None,
+            float(Fraction(10**9) / Fraction(job.achieved)) if running else None,
+            out,
+        )
+    )
 
     def braced(paths: Iterable[Path]) -> str:
         return " ".join("{" + str(p) + "}" for p in paths)

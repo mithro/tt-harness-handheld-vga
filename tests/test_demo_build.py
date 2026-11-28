@@ -132,6 +132,216 @@ def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
         demo_build.parse_vivado(facts.replace(end, f"{unmarked}\n{end}"), DVD_ACHIEVED, LOG)
 
 
+# The good fixture's clock bits: sys (BUFG_1's output) and project (the BUFGCE's output).
+SYS_BIT, PROJECT_BIT = 43, 44
+
+
+def _with_derived_clock(source_clock: int, sys_reader: str | None = None) -> dict:
+    """The good fixture plus a clock made by a flip-flop on `source_clock` (dottee's
+    `vsync` clocking `frame_counter`): `root` clocks two flip-flops that feed each other. With
+    `sys_reader` a flip-flop on sys reads one of them, marked `sys_reader` (or unmarked: "")."""
+    netlist = _netlist("good")
+    module = netlist["modules"]["crossing_fixture"]
+    template = next(c for c in module["cells"].values() if c["type"] == "FDRE")
+
+    def ff(clock: int, d: int, q: int, attributes: dict | None = None) -> dict:
+        cell = json.loads(json.dumps(template))
+        cell["connections"] = {"C": [clock], "CE": ["1"], "D": [d], "Q": [q], "R": ["0"]}
+        cell["attributes"] = attributes or {}
+        return cell
+
+    root, a, b, s = 900, 901, 902, 903
+    module["cells"]["root"] = ff(source_clock, root, root)
+    module["cells"]["frame_counter_a"] = ff(root, b, a)
+    module["cells"]["frame_counter_b"] = ff(root, a, b)
+    if sys_reader is not None:
+        marks = {cdc.CDC_ATTR: sys_reader} if sys_reader else {}
+        module["cells"]["sys_reader"] = ff(SYS_BIT, a, s, marks)
+    return netlist
+
+
+def test_a_clock_derived_from_the_project_clock_is_in_the_project_family() -> None:
+    found = demo_netlist.netlist_crossings(_with_derived_clock(PROJECT_BIT), "crossing_fixture")
+    # Its paths with `project` are not crossings: the counts are the good fixture's.
+    assert demo_netlist.check_netlist_crossings(found, LOG) == {
+        "project->sys": 1,
+        "sys->project": 5,
+    }
+
+
+def test_a_path_from_a_derived_clock_to_sys_is_still_a_crossing() -> None:
+    unmarked = _with_derived_clock(PROJECT_BIT, sys_reader="")
+    with pytest.raises(CrossingError, match=r"project->sys: frame_counter_a -> sys_reader\.D"):
+        demo_netlist.check_netlist_crossings(
+            demo_netlist.netlist_crossings(unmarked, "crossing_fixture"), LOG
+        )
+
+
+@pytest.mark.parametrize("clock", [SYS_BIT, 3], ids=["sys flip-flop", "top-level input"])
+def test_a_clock_from_anything_but_the_project_clock_is_refused(clock: int) -> None:
+    found = demo_netlist.netlist_crossings(_with_derived_clock(clock), "crossing_fixture")
+    with pytest.raises(TimingError, match=r"a clock net comes from FDRE\.Q \(root\) on the clock"):
+        demo_netlist.check_netlist_crossings(found, LOG)
+
+
+DVD_PERIOD_NS = 1e9 / float(DVD_ACHIEVED)
+
+
+def _nextpnr_with_root(
+    contributor: str = "FDRE project rising direct no-async",
+    users: str = "rising 12 falling 0",
+    delay_ns: float = 30.0,
+    project_falling: int = 0,
+) -> str:
+    """The dvd nextpnr log plus dottee's clock (`vsync`), as the pre-pack script reports it
+    (`tests/test_demo_scripts.py`), timed by nextpnr, with a path `project_clk -> vsync`."""
+    mhz = 25.174825174825173 * (2 if users.endswith("half-cycle") else 1)
+    head = (
+        f"tt-harness project clock users: net 'project_clk' rising 900 falling {project_falling}\n"
+        "tt-harness clock root: vsync\n"
+        f"tt-harness clock contributor: vsync {contributor}\n"
+        f"tt-harness clock: domain project_clk0 net 'vsync' {mhz} MHz "
+        f"(root driven by FDRE {users})\n"
+    )
+    tail = (
+        f"Info: Max frequency for clock            'vsync': 300.00 MHz (PASS at {mhz:.2f} MHz)\n"
+        f"Info: Max delay posedge project_clk  -> posedge vsync         : {delay_ns:.2f} ns\n"
+    )
+    return head + _text("nextpnr.log") + tail
+
+
+def test_nextpnr_times_a_derived_clock_in_the_project_family() -> None:
+    timing = demo_build.parse_nextpnr(_nextpnr_with_root(), DVD_ACHIEVED, LOG)
+    root = timing["project_clk0"]
+    assert (root.kind, root.root_kind, root.root_gate_of, root.half_cycle) == (
+        "project",
+        "register",
+        1,
+        False,
+    )
+    # project -> the root: one project period (a register root, no falling-edge user), not
+    # the crossing budget; it is not a crossing.
+    pair = timing["project->project_clk0"]
+    assert pair.kind == "project" and pair.requirement_ns == pytest.approx(DVD_PERIOD_NS)
+    # With a falling-edge user on either clock, half a period: 30 ns no longer fits.
+    for kwargs in ({"users": "rising 6 falling 6 half-cycle"}, {"project_falling": 1}):
+        with pytest.raises(TimingError, match=r"timing not met: project->project_clk0"):
+            demo_build.parse_nextpnr(_nextpnr_with_root(**kwargs), DVD_ACHIEVED, LOG)
+    assert demo_build.parse_nextpnr(
+        _nextpnr_with_root(users="rising 6 falling 6 half-cycle", delay_ns=15.0), DVD_ACHIEVED, LOG
+    )["project_clk0"].half_cycle
+
+
+@pytest.mark.parametrize(
+    "contributor",
+    [
+        "FDRE sys rising direct no-async",
+        "FDCE project rising direct async",
+        "port none rising direct no-async",
+    ],
+    ids=["sys flip-flop", "asynchronous clear", "top-level input"],
+)
+def test_nextpnr_refuses_a_root_not_made_from_the_project_clock(contributor: str) -> None:
+    with pytest.raises(
+        TimingError, match="unconstrained: project_clk0, the clock vsync the project"
+    ):
+        demo_build.parse_nextpnr(_nextpnr_with_root(contributor), DVD_ACHIEVED, LOG)
+
+
+def test_nextpnr_refuses_a_root_without_facts() -> None:
+    text = "\n".join(
+        ln
+        for ln in _nextpnr_with_root().splitlines()
+        if not ln.startswith("tt-harness clock contributor")
+        and not ln.startswith("tt-harness clock root")
+    )
+    with pytest.raises(TimingError, match="not the ones the facts describe"):
+        demo_build.parse_nextpnr(text, DVD_ACHIEVED, LOG)
+
+
+ROOT_PIN = "project/hvsync_gen/vsync_reg/Q"
+
+
+def _vivado_with_root(
+    contributor: str = "FDRE project rising direct no-async",
+    period: str = "79.444",
+    kind: str = "register",
+    extra: str = "",
+) -> str:
+    """The dvd Vivado facts plus dottee's clock as the roots script and
+    `project_clocks.vivado_constraints` report it, and Vivado's figures for it."""
+    head = (
+        f"tt-harness clock root: {ROOT_PIN}\n"
+        f"tt-harness clock contributor: {ROOT_PIN} {contributor}\n"
+        f"tt-harness project clock: project_clk0 on $tt_root(0) kind {kind}\n"
+        f"tt-harness clock: project_clk0 period {period} generated 1\n"
+        "tt-harness slack: project_clk0 setup 70.100\n"
+        "tt-harness slack: project_clk0 hold 0.210\n"
+        "tt-harness cross: project -> project_clk0 start project/rst_reg role none "
+        "end project/frame_counter_reg[0] role none slack 36.500 requirement 39.722\n"
+        "tt-harness cross: project_clk0 -> project start project/frame_counter_reg[3] role none "
+        "end project/rgb_reg[1] role none slack 35.100 requirement 39.722\n"
+    )
+    facts = _text("vivado-facts.log") + "\n" + _text("vivado-check-timing.rpt")
+    end = "tt-harness cross: end"
+    return head + facts.replace(end, f"{extra}{end}")
+
+
+def test_vivado_times_a_derived_clock_in_the_project_family() -> None:
+    timing, counts = demo_build.parse_vivado(_vivado_with_root(), DVD_ACHIEVED, LOG)
+    root = timing["project_clk0"]
+    assert (root.kind, root.root_kind, root.root_gate_of, root.met) == (
+        "project",
+        "register",
+        1,
+        True,
+    )
+    for key in ("project->project_clk0", "project_clk0->project"):
+        assert timing[key].kind == "project" and timing[key].met
+    # Not crossings: the crossing counts are the dvd build's own.
+    _plain, plain_counts = demo_build.parse_vivado(
+        _text("vivado-facts.log") + "\n" + _text("vivado-check-timing.rpt"), DVD_ACHIEVED, LOG
+    )
+    assert counts == plain_counts
+    # A register root is -edges {1 3 5} of the project clock: twice its period, no other.
+    with pytest.raises(ProjectClockError, match="clock project_clk0 has period 39.722 ns"):
+        demo_build.parse_vivado(_vivado_with_root(period="39.722"), DVD_ACHIEVED, LOG)
+    # A failing family path fails the build.
+    failing = _vivado_with_root().replace("slack 36.500", "slack -0.100")
+    with pytest.raises(TimingError, match=r"timing not met: project->project_clk0"):
+        demo_build.parse_vivado(failing, DVD_ACHIEVED, LOG)
+
+
+def test_vivado_still_refuses_an_unmarked_path_from_a_derived_clock_to_sys() -> None:
+    unmarked = (
+        "tt-harness cross: project_clk0 -> sys start project/frame_counter_reg[0] role none "
+        "end cpu_reg role none slack 15.000 requirement 20.000\n"
+    )
+    with pytest.raises(CrossingError, match="project_clk0 -> sys: project/frame_counter_reg"):
+        demo_build.parse_vivado(_vivado_with_root(extra=unmarked), DVD_ACHIEVED, LOG)
+    from_clock_pin = (
+        "tt-harness cross unmarked: project_clk0 -> sys start project/frame_counter_reg[0] "
+        "end cpu_reg\n"
+    )
+    with pytest.raises(CrossingError, match="starts at project/frame_counter_reg"):
+        demo_build.parse_vivado(_vivado_with_root(extra=from_clock_pin), DVD_ACHIEVED, LOG)
+
+
+@pytest.mark.parametrize(
+    "contributor",
+    [
+        "FDRE sys rising direct no-async",
+        "FDCE project rising direct async",
+        "port none rising direct no-async",
+    ],
+    ids=["sys flip-flop", "asynchronous clear", "top-level input"],
+)
+def test_vivado_refuses_a_root_not_made_from_the_project_clock(contributor: str) -> None:
+    text = _vivado_with_root(contributor, period="39.722", kind="unclassified")
+    with pytest.raises(TimingError, match=f"unconstrained: project_clk0, the clock {ROOT_PIN}"):
+        demo_build.parse_vivado(text, DVD_ACHIEVED, LOG)
+
+
 def test_unconstrained_domain_fails() -> None:
     # openXC7: a clock net the pre-pack script did not constrain is timed at a default.
     log = _text("nextpnr.log")

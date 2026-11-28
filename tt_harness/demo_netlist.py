@@ -90,8 +90,12 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
 
     Domains are found from each clock pin's net, followed back through clock buffers to its
     source: the input port `clk100` is `osc`, the flip-flop marked `(CLOCK_ATTR, "sys")` is
-    `sys`, MMCME2_ADV.CLKOUT0 is `project`. Anything else (a clock made by logic, an unknown
-    cell) is in `errors`, as is a cell type the walk does not know.
+    `sys`, MMCME2_ADV.CLKOUT0 is `project`. A flip-flop's output that is a clock (a clock the
+    project derives) is in the `project` family when that flip-flop is clocked from
+    `project`: its paths with `project` are timed, not crossings, and its paths with `sys`
+    or `osc` are crossings like `project`'s. Anything else (a flip-flop on another clock, a
+    clock made by other logic, an unknown cell) is in `errors`, as is a cell type the walk
+    does not know.
     """
     module = netlist["modules"][top]
     cells = module["cells"]
@@ -171,6 +175,17 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
                 result = PROJECT
             elif ctype in FLIP_FLOPS and current in sys_bits:
                 result = SYS
+            elif ctype in FLIP_FLOPS and pin == "Q":
+                # A clock the project derives from its own flip-flop: in the project family
+                # when that flip-flop is on the project clock (or on such a clock itself).
+                # Its timing is the pre-pack script's and `tt_harness.project_clocks`'s.
+                clock_memo[bit] = "a loop of clocks made by flip-flops"  # until known
+                parent = cells[name]["connections"].get("C", [])
+                via = clock_domain(parent[0]) if len(parent) == 1 else None
+                if via == PROJECT:
+                    result = PROJECT
+                else:
+                    result = f"{ctype}.{pin} ({name}) on the clock {via}"
             else:
                 result = f"{ctype}.{pin} ({name})"
             break
