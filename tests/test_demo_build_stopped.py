@@ -96,6 +96,13 @@ def test_the_stopped_vivado_build_refuses_what_a_stopped_clock_cannot_have(
     on_sys = inputs.replace("clock <const0>", "clock sys_clk", 1)
     with pytest.raises(InputDriverError, match="not <const0>"):
         _verify(_vivado_out(tmp_path / "e", **{"project-inputs.rpt": on_sys}))
+    # The real report's polarities as the current Tcl prints them: `unset` for the inferred
+    # flops and `1'b0` for FDCE_1; one inverted, or one unreadable, is refused.
+    assert inputs.count(" inverted unset ") == 9 and inputs.count(" inverted 1'b0 ") == 1
+    for value, name in (("1'b1", "f"), ("x", "g")):
+        flipped = inputs.replace(" inverted 1'b0 ", f" inverted {value} ")
+        with pytest.raises(InputDriverError, match="rst_n"):
+            _verify(_vivado_out(tmp_path / name, **{"project-inputs.rpt": flipped}))
 
 
 def test_the_stopped_openxc7_build_passes_its_gates() -> None:
