@@ -198,7 +198,9 @@ def main() -> int:
         netlist = json.loads((openxc7 / f"{arty_demo.TOP}.json").read_text())
         slim = _slim_netlist(netlist, nets)
         (OUT / f"{pre}yosys-project-inputs.json").write_text(_one_line_per_entry(slim))
-        (OUT / f"{pre}dvd-top-instance.v").write_text(_instance(top_v, nets))
+        clock = input_gate.instance_connections(top_v, PROJECT_INSTANCE)["clk"]
+        # The instance, and the assigns of its input nets and of its clock net.
+        (OUT / f"{pre}dvd-top-instance.v").write_text(_instance(top_v, {**nets, "clk": clock}))
         written += [
             OUT / f"{pre}{n}"
             for n in (

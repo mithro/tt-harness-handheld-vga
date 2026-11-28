@@ -67,3 +67,26 @@ The settings are the ten of [`scripts/mmcm_encoding_probe.py`](../../../scripts/
 (spike B, for the `xc7a100tcsg324-1`,
 [`docs/results/2026-11-spike-b-project-clock.md`](../../../docs/results/2026-11-spike-b-project-clock.md))
 and the two demo builds (DIVCLK 1, MULT 9, DIV 35.75; DIVCLK 8, MULT 63, DIV 25).
+
+## The stopped clock
+
+[`tt07-dvd-screensaver-0.json`](tt07-dvd-screensaver-0.json) is the dvd_screensaver fixture
+with `clock_hz` 0. The `stopped-` files are cut by `scripts/demo_build_fragments.py --prefix
+stopped-` from its builds on 2026-11-29 (both passed), with the same content as the files
+above of the same name; `stopped-dvd-top-instance.v` also has the project clock net's
+`assign`.
+
+| File | Toolchain |
+|---|---|
+| [`stopped-vivado-facts.log`](stopped-vivado-facts.log) | Vivado 2025.2 |
+| [`stopped-vivado-check-timing.rpt`](stopped-vivado-check-timing.rpt) | Vivado 2025.2 |
+| [`stopped-vivado-project-inputs.rpt`](stopped-vivado-project-inputs.rpt) | Vivado 2025.2 |
+| [`stopped-vivado-utilization.rpt`](stopped-vivado-utilization.rpt) | Vivado 2025.2 |
+| [`stopped-nextpnr.log`](stopped-nextpnr.log) | openXC7 0.8.2 |
+| [`stopped-yosys-utilization.txt`](stopped-yosys-utilization.txt) | Yosys 0.71+77 |
+| [`stopped-yosys-project-inputs.json`](stopped-yosys-project-inputs.json) | Yosys 0.71+77 |
+| [`stopped-dvd-top-instance.v`](stopped-dvd-top-instance.v) | LiteX |
+| [`stopped-cmt.fasm`](stopped-cmt.fasm) | openXC7 0.8.2 |
+
+`stopped-cmt.fasm` is written by hand: neither build's decoded bitstream has a `CMT_` line,
+so it holds a comment saying so and the first 20 lines of the openXC7 one.
