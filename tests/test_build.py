@@ -472,9 +472,12 @@ def test_tool_versions_are_the_tools_own_words(
         "nextpnr-xilinx": "nextpnr-xilinx -- Next Generation Place and Route (Version 9.9)\n",
         "vivado": "vivado v2099.1 (64-bit)\nTool Version Limit: 2099.11\nSW Build 42 on today\n",
     }
+    # nextpnr-xilinx 0.8.2 prints its `--version` banner on standard error, not output.
+    on_stderr = {"nextpnr-xilinx"}
     for name, text in banners.items():
         tool = bin_dir / name
-        tool.write_text(f"#!/bin/sh\nprintf '%s' '{text}'\n")
+        redirect = " >&2" if name in on_stderr else ""
+        tool.write_text(f"#!/bin/sh\nprintf '%s' '{text}'{redirect}\n")
         tool.chmod(0o755)
     settings = tmp_path / "settings64.sh"
     settings.write_text(f'PATH="{bin_dir}:$PATH"\n')

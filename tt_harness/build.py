@@ -1736,9 +1736,12 @@ def flow_sha256() -> str:
 
 
 def _version_lines(cmd: list[str], what: str) -> list[str]:
-    """The lines a version command prints; RuntimeError if it fails or prints nothing."""
+    """The lines a version command prints on its standard output, or on its standard error
+    when it prints nothing on the output (nextpnr-xilinx 0.8.2 prints `--version` there);
+    RuntimeError if it fails or prints nothing."""
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    text = done.stdout if done.stdout.strip() else done.stderr
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if done.returncode != 0 or not lines:
         said = " ".join((done.stdout + done.stderr).split())[-300:]
         raise RuntimeError(f"{what} version: exit {done.returncode}: {said}")
