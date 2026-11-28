@@ -143,7 +143,8 @@ design's INTERNAL state stays where the stimulus left it.
 
 Simulation: `sim_clock=True` instantiates no `ProjectClock` and leaves the clock of domain
 `project` for the test bench to drive (gated by `clock_enable_x`, the registered
-`clock_enable`, as the hardware's clock gate is: `tt_harness/sim/soc_main.cpp`); reset cells are emitted in their behavioural form so
+`clock_enable`, through a model of `ProjectClock`'s two-flop CE synchroniser and its
+BUFGCE: `tt_harness/sim/soc_main.cpp`); reset cells are emitted in their behavioural form so
 Verilator and Migen's Verilog output work. The real clock path (MMCM) is exercised by builds.
 `clock_hz == 0` (clock stopped, as on the demo board): no MMCM, the project clock is the
 constant 0, `locked` and `clock_running` read 0 and every system-side operation still

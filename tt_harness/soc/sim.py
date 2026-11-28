@@ -130,8 +130,8 @@ def build_soc(sources: Sources, demo_json: bytes, atspeed_clocks: int):
     soc.crg = CRG(plat.request("sys_clk"), rst=plat.request("sys_rst"))
     soc.comb += [
         ClockSignal("project").eq(plat.request("project_clk")),
-        # The bench gates its project clock with the slot's registered clock enable, as the
-        # hardware's clock gate does (soc_main.cpp).
+        # The bench gates its project clock with the slot's registered clock enable, through
+        # a model of ProjectClock's CE synchroniser and BUFGCE (soc_main.cpp).
         plat.request("project_clk_enable").eq(slot.clock_enable_x),
     ]
     return soc

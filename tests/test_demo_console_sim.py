@@ -20,7 +20,8 @@ at-speed check"). The CRC is therefore the reference's.
   console, N the reference's whole span: the at-speed check is `exact`, and the framebuffer
   block arrives whole (its CRC-32, computed bit by bit in the firmware, checks) and is one of
   the reference's 13 frames exactly. The simulation gates the project clock with
-  `clock_enable` as the hardware does, so this also checks that `fb` stops the design while it
+  `clock_enable` through a model of the hardware's CE synchroniser and clock buffer
+  (`soc_main.cpp`), so this also checks that `fb` stops the design while it
   sends (a running design would be read back sheared).
 
 The first test does not run `fb`: its 76 813 bytes take 6.7 s of simulated time at

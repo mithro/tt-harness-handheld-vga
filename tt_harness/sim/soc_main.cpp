@@ -6,10 +6,14 @@
 //          [--reboot-cycle R]
 //
 // Drives two unrelated clocks: sys_clk at S Hz and project_clk at P Hz (P = 0: the
-// project clock never toggles, as with clock_hz 0). project_clk is gated by the SoC's
-// project_clk_enable output (the slot's registered clock_enable) as the hardware's clock
-// gate does it: a rising edge due while the enable is 0 is skipped and the clock stays low,
-// a falling edge always happens, so the clock stops and starts on whole cycles. Edges are scheduled on an exact
+// project clock never toggles, as with clock_hz 0). project_clk is gated as the hardware's
+// clock gate (tt_harness/core/clocking.py, ProjectClock) gates it. The free-running clock
+// at P Hz clocks a two-flop synchroniser of `project_clk_enable & locked`, and its second
+// flop is the gate's CE. `project_clk_enable` is the SoC's output, the slot's registered
+// clock_enable. `locked` is the MMCM's; the simulation has no MMCM, so it is 1. A rising
+// edge passes only if CE was 1 before it, and a falling edge always passes, so the clock
+// stops and starts on whole cycles two free-running edges after the enable changes, as on
+// the board. Edges are scheduled on an exact
 // picosecond grid, edge k of a clock at floor(k * 1e12 / (2 f)), so the long-run rate is
 // exact. sys_rst is held high for the first 16 system cycles, and again for 16 cycles
 // from system cycle R when --reboot-cycle is given (a soft reboot: every register with a
@@ -200,6 +204,9 @@ int main(int argc, char** argv) {
         return 6;
     }
     uint64_t sys_k = 1, proj_k = 1;  // index of each clock's next edge
+    constexpr bool kMmcmLocked = true;  // no MMCM in the simulation
+    bool free_clk = false;              // the free-running project clock
+    bool ce1 = false, ce2 = false;      // the CE synchroniser; ce2 is the gate's CE
     uint64_t cycle = 0;
     top->sys_clk = 0;
     top->project_clk = 0;
@@ -218,7 +225,14 @@ int main(int argc, char** argv) {
             sys_k++;
         }
         if (t_proj == now) {
-            if (top->project_clk || top->project_clk_enable) top->project_clk = !top->project_clk;
+            free_clk = !free_clk;
+            if (free_clk) {
+                if (ce2) top->project_clk = 1;  // CE as it was before this edge
+                ce2 = ce1;
+                ce1 = top->project_clk_enable && kMmcmLocked;
+            } else {
+                top->project_clk = 0;
+            }
             proj_k++;
         }
         context->time(now);
