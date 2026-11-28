@@ -39,6 +39,12 @@ DVD_ACHIEVED = Fraction(100_000_000 * 9 * 4, 143)
 LOG = Path("build.log")
 
 
+@pytest.fixture(autouse=True)
+def _in_tmp_path(tmp_path: Path, monkeypatch) -> None:
+    """The gates append to `LOG`, a relative path: keep it out of the checkout."""
+    monkeypatch.chdir(tmp_path)
+
+
 def _netlist(name: str) -> dict:
     return json.loads((DATA / f"yosys-crossing-{name}.json").read_text())
 
@@ -102,9 +108,13 @@ def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
         )
 
     # Vivado: every endpoint between the clocks, and the paths from unmarked registers.
-    facts = _text("vivado-facts.log")
+    facts = _text("vivado-facts.log") + "\n" + _text("vivado-check-timing.rpt")
     _vivado_verify(_vivado_out(tmp_path / "good"))
-    line = next(ln for ln in facts.splitlines() if ln.startswith("tt-harness cross: sys ->"))
+    # (sys -> osc is the synchronous divider pair, not a crossing.)
+    line = next(
+        ln for ln in facts.splitlines() if ln.startswith("tt-harness cross: sys -> project ")
+    )
+    assert f"role {cdc.CDC_SYNC}" in line
     unsynced = line.replace(f"role {cdc.CDC_SYNC}", "role none")
     with pytest.raises(CrossingError, match="not a sync register"):
         demo_build.parse_vivado(facts.replace(line, unsynced), DVD_ACHIEVED, LOG)
@@ -149,7 +159,10 @@ def test_unconstrained_domain_fails() -> None:
     )
     with pytest.raises(TimingError, match=r"no clock \['project'\]"):
         demo_build.parse_vivado(no_project, DVD_ACHIEVED, LOG)
-    relaxed = re.sub(r"(tt-harness cross: .* requirement )[\d.]+", r"\g<1>40.000", facts, count=1)
+    relaxed = re.sub(
+        r"(tt-harness cross: project -> sys .* requirement )[\d.]+", r"\g<1>40.000", facts, count=1
+    )
+    assert relaxed != facts
     with pytest.raises(TimingError, match="not the budget"):
         demo_build.parse_vivado(relaxed, DVD_ACHIEVED, LOG)
 
@@ -178,7 +191,7 @@ def test_clock_off_by_more_than_0_1_percent_fails(tmp_path: Path) -> None:
             facts.replace("CLKFBOUT_MULT_F 9.000", "CLKFBOUT_MULT_F 9.125"),
         )
     period = re.search(r"tt-harness clock: project period ([\d.]+)", facts).group(1)
-    with pytest.raises(ProjectClockError, match="period 40.000"):
+    with pytest.raises(ProjectClockError, match="period 40.0 ns"):
         demo_build.parse_vivado(
             facts.replace(f"project period {period}", "project period 40.000")
             + _text("vivado-check-timing.rpt"),
