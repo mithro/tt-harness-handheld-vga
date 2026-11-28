@@ -4,9 +4,10 @@
 commands to its UART input and reading the answers.
 
 The design is the pool's `tt07/tt_um_tinytapeout_dvd_screensaver` as it is. It never resets
-`prev_y`, so its outputs after a later reset depend on when that reset came; the firmware's
-at-speed check runs at boot from the first release after configuration (as the reference
-starts), so the CRC is the reference's anyway.
+`prev_y`, so its outputs after a later reset depend on when that reset came. The firmware's
+boot at-speed check is a held start: the design is in reset from configuration, and the
+check's own release inside its window is the design's first (docs/registers.md, "The boot
+at-speed check"). The CRC is therefore the reference's.
 
 - `test_sim_console_atspeed_crc_equals_the_reference`: boots with a boot check of N clocks;
   `seg`, `state` and `mode` answer (640x480@60 once the firmware has classified it);

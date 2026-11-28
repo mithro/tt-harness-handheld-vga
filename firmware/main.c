@@ -365,18 +365,21 @@ static void state_line(uint32_t t_ms, const char *field, uint32_t value, int hex
 
 // ---- the boot at-speed check (docs/registers.md, "The boot at-speed check") ------------
 //
-// The reference starts from the design's power-up state, so the at-speed check runs once,
-// from the first release of reset after configuration, before the runner selects the
-// project: the clock is started, reset is released and the check is started at once (its
-// own reset comes a few dozen project clocks later, within the design's first line), the
-// CRC is stored, and the slot goes back to its power-up state for the runner. `atspeed N`
-// reports the stored result; another check needs a new configuration.
+// Run once, before the runner selects the project, on a design held in reset since
+// configuration. The check is started with `hold` while `slot_rst_n` is still 0. It takes
+// the reset over (`atspeed_status.armed`), and only then is `slot_rst_n` written 1. The
+// check's own release at window clock 10 is the first clock the design sees with `rst_n` 1
+// since configuration (tt_harness/core/atspeed.py, "A held start"). Before the window the
+// design is clocked in reset with `ena` 0. The CRC is stored, and the slot goes back to
+// reset with the clock stopped for the runner. `atspeed N` reports the stored result;
+// another check needs a new configuration.
 
 static uint32_t boot_n;    // info_atspeed_clocks
 static uint32_t boot_crc;  // valid when boot_why is 0
 static const char *boot_why = "no at-speed check: demo.json was refused";
 
 #define CLOCK_START_MS 100  // the project clock must run this soon after it is enabled
+#define ARM_MS 10           // a held start must take the reset over this soon
 
 static void boot_report(uint32_t now) {
     struct text *t = line();
@@ -398,6 +401,16 @@ static void boot_report(uint32_t now) {
     }
 }
 
+// Wait for `bit` of `read()` at most `ms` milliseconds; 1 if it came.
+static int wait_bit(uint32_t (*read)(void), uint32_t bit, uint32_t ms) {
+    uint32_t t0 = clock_ms();
+    while (!(read() & bit)) {
+        console_poll();
+        if (clock_ms() - t0 > ms) return 0;
+    }
+    return 1;
+}
+
 static void boot_atspeed(void) {
     boot_n = info_atspeed_clocks_read();
     if (clock_hz_requested == 0) {
@@ -412,32 +425,32 @@ static void boot_atspeed(void) {
         return;
     }
     uint32_t limit = (uint32_t)limit64;
-    slot_clock_enable_write(1);
-    uint32_t t0 = clock_ms();
-    while (!(slot_status_read() & 2)) {
-        console_poll();
-        if (clock_ms() - t0 > CLOCK_START_MS) {
-            slot_clock_enable_write(0);
-            boot_why = "no at-speed check: the project clock did not start within 100 ms";
-            boot_report(clock_ms());
-            return;
-        }
+    slot_clock_enable_write(1);  // the design is clocked in reset, `ena` 0
+    if (!wait_bit(slot_status_read, 1u << CSR_SLOT_STATUS_CLOCK_RUNNING_OFFSET, CLOCK_START_MS)) {
+        slot_clock_enable_write(0);
+        boot_why = "no at-speed check: the project clock did not start within 100 ms";
+        boot_report(clock_ms());
+        return;
     }
-    boot_why = 0;
-    slot_rst_n_write(1);  // the first release of reset after configuration
     atspeed_clocks_write(boot_n);
-    atspeed_control_write(1u << CSR_ATSPEED_CONTROL_START_OFFSET);
-    uint32_t start = clock_ms();
-    while (!(atspeed_status_read() & (1u << CSR_ATSPEED_STATUS_DONE_OFFSET))) {
-        console_poll();
-        if (clock_ms() - start > limit) {
-            atspeed_control_write(1u << CSR_ATSPEED_CONTROL_ABORT_OFFSET);
+    atspeed_control_write((1u << CSR_ATSPEED_CONTROL_START_OFFSET) |
+                          (1u << CSR_ATSPEED_CONTROL_HOLD_OFFSET));
+    boot_why = 0;
+    if (!wait_bit(atspeed_status_read, 1u << CSR_ATSPEED_STATUS_ARMED_OFFSET, ARM_MS)) {
+        boot_why = "no at-speed check: it did not take the design's reset over within 10 ms";
+    } else {
+        slot_rst_n_write(1);  // delivered to the check, which releases it inside the window
+        if (!wait_bit(atspeed_status_read, 1u << CSR_ATSPEED_STATUS_DONE_OFFSET, limit)) {
             boot_why = "no at-speed check: it did not finish in its time limit";
-            break;
         }
     }
-    if (!boot_why) boot_crc = atspeed_crc_read();
-    // the power-up state again: in reset, clock stopped
+    if (boot_why) {
+        atspeed_control_write(1u << CSR_ATSPEED_CONTROL_ABORT_OFFSET);
+    } else {
+        boot_crc = atspeed_crc_read();
+    }
+    atspeed_control_write(0);  // `hold` back to 0
+    // in reset with the clock stopped again, for the runner
     slot_rst_n_write(0);
     slot_clock_enable_write(0);
     boot_report(clock_ms());
@@ -748,14 +761,15 @@ int main(void) {
     text_str(t, " steps=");
     text_u32(t, demo.step_count);
     console_text(t);
-    boot_atspeed();  // before the runner: the reference starts from the power-up state
+    boot_atspeed();  // before the runner, on the design in reset since configuration
 
     runner_init(&runner, &demo, &hal_litex);
     uint32_t now = clock_ms();
     runner_tick(&runner, now);  // the selection: ena, clock, ui_in, the first steps
     // What enabling a project does to its reset is the SDK's, not the runner's
-    // (docs/demo-runner.md, open question 1): the slot powers up in reset, and the design
-    // leaves it once, here, with everything the selection wrote in place at the release.
+    // (docs/demo-runner.md, open question 1): the slot is in reset (from power-up, and
+    // again after the boot at-speed check), and the runner's release is here, with
+    // everything the selection wrote in place at the release.
     slot_rst_n_write(1);
     t = line();
     text_str(t, "state t_ms=");

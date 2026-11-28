@@ -63,7 +63,7 @@ builds use it the same way. At boot it
    [`tt_harness/demo/validate.py`](../tt_harness/demo/validate.py) byte for byte) and the
    build's own conditions (one project; its `clock_hz` is the slot's);
 3. runs the boot at-speed check ("The boot at-speed check" below), then puts the slot back in
-   its power-up state;
+   reset with its clock stopped;
 4. runs it with the demo board's runner ([`runner.c`](../firmware/runner.c),
    [`docs/demo-runner.md`](demo-runner.md)): the selection writes `ena`, the clock and `ui_in`
    (and the first steps), then `rst_n` is released once;
@@ -289,24 +289,39 @@ at-speed check; nothing runs.
 
 #### The boot at-speed check
 
-The reference starts from the design's power-up state, so the check runs once, from the first
-release of reset after configuration, before the runner starts
-([`main.c`](../firmware/main.c), `boot_atspeed`):
+The check runs once, before the runner starts, on the design held in reset since
+configuration ([`main.c`](../firmware/main.c), `boot_atspeed`):
 
 1. `slot_clock_enable` 1, then a wait for `slot_status.clock_running` (at most 100 ms);
-2. `slot_rst_n` 1, then at once `atspeed_clocks` = `info_atspeed_clocks` and
-   `atspeed_control.start`;
-3. a wait for `atspeed_status.done`, at most `N * 1000 / clock_hz + ATSPEED_MARGIN_MS` ms
+2. `atspeed_clocks` = `info_atspeed_clocks`, then `atspeed_control.start` with
+   `atspeed_control.hold`, while `slot_rst_n` is still 0;
+3. a wait for `atspeed_status.armed` (at most 10 ms): the check now holds the design's
+   reset;
+4. `slot_rst_n` 1, which the slot delivers to the check;
+5. a wait for `atspeed_status.done`, at most `N * 1000 / clock_hz + ATSPEED_MARGIN_MS` ms
    (`ATSPEED_MARGIN_MS` is 100, from
    [`tt_harness/soc/limits.py`](../tt_harness/soc/limits.py)); past that,
    `atspeed_control.abort`;
-4. `slot_rst_n` 0 and `slot_clock_enable` 0;
-5. the `atspeed` line.
+6. `slot_rst_n` 0 and `slot_clock_enable` 0;
+7. the `atspeed` line.
 
-The check's own reset comes a few dozen project clocks after the release, within the design's
-first line, so a register that `rst_n` does not clear still holds its power-up value. A second
-check would start from what the design did in the first, so another check needs a new
-configuration (load the bitstream again).
+What the held start guarantees ([`atspeed.py`](../tt_harness/core/atspeed.py), "A held
+start"):
+
+| Clocks | `rst_n` | `ena` |
+| --- | --- | --- |
+| from step 1 to window clock 0 | 0 | 0 |
+| window clocks 0 to 9 | 0 | 1 |
+| window clock 10 on | 1 | 1 |
+
+No clock before window clock 0 has `rst_n` 1
+([`tests/test_atspeed.py`](../tests/test_atspeed.py),
+`test_a_held_check_owns_the_design_s_first_release`). The design is clocked in reset from
+step 1, which the reference's power-up is not. A register that reset does not set and that
+changes while the design is in reset can therefore still differ from the reference.
+
+A second check would start from what the design did in the first. So another check needs a
+new configuration (load the bitstream again).
 
 | Case | `status` | Reason |
 | --- | --- | --- |
@@ -314,6 +329,7 @@ configuration (load the bitstream again).
 | `demo.json` refused | none | no `atspeed` line |
 | time limit over `DEMO_MAX_MS` | `not_run` | the limit does not fit |
 | no running clock in 100 ms | `not_run` | the clock did not start |
+| not `armed` in 10 ms | `not_run` | the check did not take the reset over |
 | not done in its time limit | `not_run` | it did not finish |
 
 `N` is the reference's `clocks`: `build-demo` loads the reference and builds it into
@@ -666,8 +682,8 @@ The harness's error display: a seven-segment pattern, bit i the segment of `uo_o
 | Register | Address | Words | Bits | Access | Reset |
 |---|---|---|---|---|---|
 | `atspeed_clocks` | `0xf000a000` | 1 | 32 | read-write | `0x0` |
-| `atspeed_control` | `0xf000a004` | 1 | 2 | read-write | `0x0` |
-| `atspeed_status` | `0xf000a008` | 1 | 2 | read-only | - |
+| `atspeed_control` | `0xf000a004` | 1 | 3 | read-write | `0x0` |
+| `atspeed_status` | `0xf000a008` | 1 | 3 | read-only | - |
 | `atspeed_crc` | `0xf000a00c` | 1 | 32 | read-only | - |
 
 #### `atspeed_clocks`
@@ -682,9 +698,11 @@ At-speed check commands.
 |---|---|---|---|
 | `start` | 0 | write: pulse | `0x0` |
 | `abort` | 1 | write: pulse | `0x0` |
+| `hold` | 2 | read-write | `0x0` |
 
 - `start`: Start a check of `clocks`; cancels any earlier one.
 - `abort`: Abort the check; wins over a start in the same write.
+- `hold`: Sampled with `start`: the check holds the design in reset until `slot_rst_n` is released, then releases it inside the window.
 
 #### `atspeed_status`
 
@@ -694,9 +712,11 @@ At-speed check state.
 |---|---|---|---|
 | `busy` | 0 | read-only | - |
 | `done` | 1 | read-only | - |
+| `armed` | 2 | read-only | - |
 
 - `busy`: A start was given and has not finished.
 - `done`: The most recent start finished: `crc` is valid.
+- `armed`: The most recent start has begun; with `hold`, the check holds the design's reset and `slot_rst_n` may be released.
 
 #### `atspeed_crc`
 
