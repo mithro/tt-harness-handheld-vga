@@ -107,6 +107,7 @@ def test_ssh_command_is_batch_mode_with_one_quoted_remote_command():
     cmd = runner.command(argv)
     assert cmd[0] == "ssh"
     assert "BatchMode=yes" in cmd
+    assert cmd[cmd.index("LogLevel=ERROR") - 1] == "-o"  # no login banner in any output
     assert any(c.startswith("ConnectTimeout=") for c in cmd)
     assert cmd[cmd.index("-p") + 1] == "10722"
     assert cmd[-2] == "pi@ps1.fpgas.online" and cmd[-3] == "--"

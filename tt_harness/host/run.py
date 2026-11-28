@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import gzip
 import hashlib
 import json
@@ -45,7 +46,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -324,6 +325,10 @@ class SshRunner:
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=4",
+            # The login banner (on PS1 it holds the shared password) is shown at log level
+            # INFO and above: ERROR keeps it out of every captured output, log and message.
+            "-o",
+            "LogLevel=ERROR",
         ]
         if known_hosts is not None:
             known_hosts = Path(known_hosts).resolve()
@@ -650,20 +655,17 @@ class _Listening:
         return self.duplex.read(timeout_s)
 
 
-def run_demo(
-    build: demo_build.DemoBuildResult,
-    board: Board,
-    reference: verdict.Reference,
-    *,
-    out_dir: Path,
-    runner: Runner | None = None,
-) -> demo_console.DemoRunResult:
-    """Load `build` on `board` and run `run_checks` over its console.
+@contextlib.contextmanager
+def demo_session(
+    build: demo_build.DemoBuildResult, board: Board, runner: Runner | None = None
+) -> Iterator[demo_console.Console]:
+    """Load `build` on `board` and give its console, from the first byte after configuration.
 
     The board host's activity check first (`BoardBusy`, nothing uploaded); then a private
     directory with `board_host.py` and the bitstream; the console relay (`board_host.py
     console`) is started and listening before the bitstream is loaded, so the boot report is
-    not missed; the directory is removed whatever happens (which also stops the relay).
+    not missed; on leaving, the directory is removed whatever happened (which also stops the
+    relay).
     """
     check_board(board)
     bits = Path(build.bitstream).read_bytes()
@@ -698,8 +700,7 @@ def run_demo(
             "loading the bitstream",
             timeout=LOAD_TIMEOUT_S,
         )
-        console = demo_console.Console(transport, transport.rest, time_scale=1.0)
-        result = demo_console.run_checks(console, build, reference, out_dir)
+        yield demo_console.Console(transport, transport.rest, time_scale=1.0)
         failed = False
     finally:
         if duplex is not None:
@@ -710,4 +711,16 @@ def run_demo(
             if not failed:
                 raise
             print(f"tt-harness: warning: {e}", file=sys.stderr)
-    return result
+
+
+def run_demo(
+    build: demo_build.DemoBuildResult,
+    board: Board,
+    reference: verdict.Reference,
+    *,
+    out_dir: Path,
+    runner: Runner | None = None,
+) -> demo_console.DemoRunResult:
+    """Load `build` on `board` (`demo_session`) and run `run_checks` over its console."""
+    with demo_session(build, board, runner) as console:
+        return demo_console.run_checks(console, build, reference, out_dir)

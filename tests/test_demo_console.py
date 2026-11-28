@@ -414,6 +414,30 @@ def test_run_demo_loads_after_the_console_listens_and_cleans_up(tmp_path: Path) 
     assert host.files == {}
 
 
+def test_a_demo_session_keeps_the_console_open_for_more_commands(tmp_path: Path) -> None:
+    # The pool run's gamepad check: run_checks, then more commands on the same load.
+    host = DemoHost(FakeFirmware())
+    with run.demo_session(build_result(tmp_path), BOARD, runner=host) as console:
+        result = demo_console.run_checks(console, build_result(tmp_path), reference(), tmp_path)
+        assert result.atspeed.kind == "exact"
+        pressed = console.press((("a",),), 250, 1.0)
+        assert pressed.gamepad == gamepad_bits((("a",),))
+        assert ("close",) not in host.events
+    assert host.events.count(("close",)) == 1
+    assert sum(1 for e in host.events if e[0] == "run" and "openFPGALoader" in e[1]) <= 1
+    assert host.dirs == set() and host.files == {}
+
+
+def test_a_demo_session_cleans_up_when_its_body_fails(tmp_path: Path) -> None:
+    host = DemoHost(FakeFirmware())
+    with (
+        pytest.raises(RuntimeError, match="body"),
+        run.demo_session(build_result(tmp_path), BOARD, runner=host),
+    ):
+        raise RuntimeError("body failed")
+    assert ("close",) in host.events and host.dirs == set()
+
+
 def test_run_demo_refuses_a_busy_board(tmp_path: Path) -> None:
     host = DemoHost(FakeFirmware(), probe=probe(terminals=[terminal(30)]))
     with pytest.raises(run.BoardBusy):
