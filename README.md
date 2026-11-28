@@ -62,14 +62,15 @@ marked `board` use a real board and run only with `--board`.
 
 The `tt-harness` command (`uv run tt-harness --help`) has these sub-commands:
 
-| Sub-command | What it does |
-|---|---|
-| `fetch` | fetch a design's sources and print the source root |
-| `reference` | simulate a design with Verilator and dump `uo_out` once per clock |
-| `build-compare` | build the compare bitstream for a design and gate it on timing |
-| `verdict` | compare a UART recording with the shared reference and print JSON |
-| `run-compare` | build, run on a board over SSH, record and compare; print JSON |
-| `pool-sim` | run every pool design through the simulated compare build |
+| Sub-command | Takes | Prints |
+|---|---|---|
+| `fetch` | a design | its source root |
+| `reference` | a design | the path of its Verilator `uo_out` dump |
+| `build-compare` | a design | the path of its timing-gated compare bitstream |
+| `build-demo` | a design and its `demo.json` | the path of its gated demo bitstream |
+| `verdict` | a design and a UART recording | the verdict, as JSON |
+| `run-compare` | a design and a board | the verdict of a board run, as JSON |
+| `pool-sim` | the first test pool | a verdict per design, from simulation |
 
 One build, with the open flow, after installing the tools:
 
@@ -87,10 +88,10 @@ uv run tt-harness pool-sim --clocks 1300000 --jobs 8
 Two sibling checkouts are read as files (never imported), found through these
 environment variables:
 
-| Variable | Default | Holds |
-|---|---|---|
-| `TT_VIDEOS_REPO` | `~/github/TinyTapeout/tinytapeout-vga-videos` | the manifest of designs ([tinytapeout-vga-videos](https://github.com/mithro/tinytapeout-vga-videos)) |
-| `TT_REFERENCE_DIR` | `~/github/TinyTapeout/tt-harness-fpga-vga/work/reference` | the shared reference simulations ([tt-harness-fpga-vga](https://github.com/mithro/tt-harness-fpga-vga)) |
+| Variable | Default | Holds | Repository |
+|---|---|---|---|
+| `TT_VIDEOS_REPO` | `~/github/TinyTapeout/tinytapeout-vga-videos` | design manifest | [tinytapeout-vga-videos](https://github.com/mithro/tinytapeout-vga-videos) |
+| `TT_REFERENCE_DIR` | `~/github/TinyTapeout/tt-harness-fpga-vga/work/reference` | shared reference simulations | [tt-harness-fpga-vga](https://github.com/mithro/tt-harness-fpga-vga) |
 
 Both can also be given per command (`--videos-repo`, `--reference-dir`).
 
