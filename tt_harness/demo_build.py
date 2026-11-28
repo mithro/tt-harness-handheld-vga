@@ -79,6 +79,8 @@ from tt_harness import clock_build as cb
 from tt_harness.boards import arty_demo
 from tt_harness.build import (
     CHIPDB,
+    LIMIT_NO_DSP,
+    LIMIT_NO_HOLD,
     NEXTPNR_FMAX,
     PRJXRAY_DB,
     SYNTH_XILINX_OPTIONS,
@@ -87,10 +89,11 @@ from tt_harness.build import (
     VIVADO_CHECKS,
     BuildError,
     InputDriverError,
+    Limitations,
     TimingDomain,
     TimingError,
+    _vivado_rewritten_sources,
     nettype_retry,
-    rewrite_nettype_none,
     undeclared_symbols,
 )
 from tt_harness.core import cdc
@@ -101,7 +104,6 @@ from tt_harness.soc import core
 
 BOARDS = {arty_demo.NAME: arty_demo}
 TOOLCHAINS = ("openxc7", "vivado")
-TOOL_NAMES = {"openxc7": "openXC7", "vivado": "Vivado"}
 LOG_NAME = "build.log"
 MAX_JOBS = 16
 STEP_TIMEOUT_S = 3 * 3600
@@ -120,14 +122,12 @@ MAY_HAVE_NO_PATHS = (OSC,)
 PERIOD_SLACK_NS = 1e-3
 MHZ_SLACK = 0.01
 
-# What a build does not establish, in fixed wording; `DemoBuildResult.limitations`.
-Limitations = tuple[str, ...]
-LIMIT_NO_HOLD = "openXC7: nextpnr-xilinx performs no hold analysis"
+# What a build does not establish, in fixed wording; `DemoBuildResult.limitations` (the
+# standing openXC7 facts LIMIT_NO_HOLD and LIMIT_NO_DSP are `tt_harness.build`'s).
 LIMIT_CROSS = (
     "openXC7: crossings are checked as nextpnr's worst data-path delay per clock pair against "
     "the budget, not per path; which paths cross is checked on the Yosys netlist"
 )
-LIMIT_NO_DSP = "openXC7: synthesised without DSP inference (synth_xilinx -nodsp)"
 LIMIT_ASYNC_REG = (
     "openXC7: ASYNC_REG is not passed to nextpnr-xilinx, which does not place synchroniser "
     "flops together"
@@ -490,15 +490,10 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
 
 # The netlist walk (openXC7) -------------------------------------------------------------------
 
-FLIP_FLOPS = ("FDRE", "FDSE", "FDCE", "FDPE")
-CLOCK_BUFFERS = {
-    "BUFG": "I",
-    "BUFGCE": "I",
-    "BUFGCTRL": "I0",
-    "BUFH": "I",
-    "BUFHCE": "I",
-    "IBUF": "I",
-}
+# input_gate's: the flip-flop types, and the clock buffers a clock net is followed back
+# through (each with one clock input, pin `I`; a BUFGCTRL is not one, and is an unknown cell).
+FLIP_FLOPS = input_gate.FLIP_FLOPS
+CLOCK_BUFFERS = input_gate.CLOCK_BUFFERS
 CLOCK_SOURCES = ("MMCME2_ADV", "PLLE2_ADV")
 # Sequential cells: their clock pins.
 _SEQ_CLOCK = {
@@ -569,11 +564,19 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
         if port.get("direction") == "input"
         for bit in port["bits"]
     }
+
+    def _role(attrs: dict, where: str) -> str | None:
+        try:
+            return cdc.role_of(attrs)
+        except ValueError as e:
+            out.errors.append(f"{where}: {e}")
+            return None
+
     roles: dict = {}  # bit -> role
     sys_bits: set = set()
     for net in module["netnames"].values():
         attrs = net.get("attributes", {})
-        role = str(attrs.get(cdc.CDC_ATTR, "")).strip()
+        role = _role(attrs, "net")
         if role:
             for bit in net["bits"]:
                 roles[bit] = role
@@ -582,7 +585,7 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
 
     def cell_role(name: str) -> str:
         cell = cells[name]
-        found = str(cell.get("attributes", {}).get(cdc.CDC_ATTR, "")).strip()
+        found = _role(cell.get("attributes", {}), f"cell {name}")
         if found:
             return found
         for pin, direction in cell.get("port_directions", {}).items():
@@ -602,7 +605,7 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
             return clock_memo[bit]
         current, hops = bit, 0
         result = None
-        while hops < 16:
+        while hops < input_gate.MAX_CLOCK_HOPS:
             hops += 1
             if current in ports:
                 result = OSC if ports[current] == arty_demo.OSC_PORT else f"port {ports[current]}"
@@ -614,7 +617,7 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
             name, pin = found
             ctype = cells[name]["type"]
             if ctype in CLOCK_BUFFERS:
-                ins = cells[name]["connections"].get(CLOCK_BUFFERS[ctype], [])
+                ins = cells[name]["connections"].get("I", [])
                 if len(ins) != 1:
                     result = f"{ctype} {name} with no input"
                     break
@@ -628,7 +631,7 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
                 result = f"{ctype}.{pin} ({name})"
             break
         else:
-            result = "a chain of more than 16 clock buffers"
+            result = f"a chain of more than {input_gate.MAX_CLOCK_HOPS} clock buffers"
         clock_memo[bit] = result
         if result not in DOMAINS:
             out.errors.append(f"a clock net comes from {result}, which is no known domain")
@@ -1333,31 +1336,6 @@ def vivado_constraints(achieved: Fraction) -> str:
     )
 
 
-def _nettype_copies(job: _Job) -> tuple[list[Path], list[Path]]:
-    """Copies of src/ with each `default_nettype none` read as `wire` (recorded), for
-    Vivado's Synth 8-6735 (as `tt_harness.build` does for the compare build)."""
-    src = job.sources.root / "src"
-    files, include_dirs = _project_files(job)
-    outside = [str(p) for p in [*files, *include_dirs] if not p.is_relative_to(src)]
-    if outside:
-        raise BuildError(f"{job.project.id}: {', '.join(outside)} not under {src}", job.log)
-    dest = job.out_dir / "src-nettype-wire"
-    if dest.exists():
-        shutil.rmtree(dest)
-    shutil.copytree(src, dest, symlinks=False)
-    for path in sorted(dest.rglob("*")):
-        if path.is_file() and path.suffix in (".v", ".sv", ".vh", ".svh"):
-            text = path.read_bytes().decode("utf-8", errors="surrogateescape")
-            fixed, count = rewrite_nettype_none(text)
-            if count:
-                path.write_bytes(fixed.encode("utf-8", errors="surrogateescape"))
-                job.rewrites.append((str(src / path.relative_to(dest)), count))
-    return (
-        [dest / f.relative_to(src) for f in files],
-        [dest / d.relative_to(src) for d in include_dirs],
-    )
-
-
 def _vivado_script(job: _Job, files: list[Path], dirs: list[Path]) -> Path:
     out = job.out_dir
     constraints = out / "constraints.tcl"
@@ -1426,7 +1404,7 @@ def _vivado(job: _Job) -> FlowResult:
         if decision != "retry":
             break
         _note(job.log, f"retrying Vivado with `default_nettype wire` copies ({', '.join(named)})")
-        files, dirs = _nettype_copies(job)
+        files, dirs = _vivado_rewritten_sources(job)
     if job.rewrites:
         missing = undeclared_symbols(text, files)
         if missing:

@@ -142,6 +142,8 @@ CHIPDB = tools.TOOLCHAINS / "chipdb"
 Kind = Literal["sys", "pclk", "project", "cross"]
 PROJECT = "project:"
 
+# What a build's result does not establish: its entries in fixed wording (below).
+Limitations = tuple[str, ...]
 # Standing facts of every openXC7 build, in fixed wording for quoting.
 LIMIT_NO_HOLD = "openXC7: nextpnr-xilinx performs no hold analysis"
 LIMIT_CROSS_BUDGET = (
@@ -237,7 +239,7 @@ class BuildResult:
     # directives changed in each (Vivado only, and only when it needed it).
     source_rewrites: tuple[tuple[str, int], ...] = ()
     # What this build's timing result does not cover, in fixed wording.
-    limitations: tuple[str, ...] = ()
+    limitations: Limitations = ()
     # (project input, what drives its net in the implemented netlist): `constant` or a
     # flip-flop type; anything else fails the build (`tt_harness.input_gate`).
     input_drivers: tuple[tuple[str, str], ...] = ()

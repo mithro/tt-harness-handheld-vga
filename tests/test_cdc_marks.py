@@ -67,3 +67,14 @@ def test_mark_refuses_an_unknown_role_and_role_of_reads_it_back() -> None:
     s.attr.add((cdc.CDC_ATTR, cdc.CDC_SOURCE))
     with pytest.raises(ValueError, match="more than one crossing role"):
         cdc.role_of(s.attr)
+
+
+def test_role_of_reads_a_yosys_netlist_attribute_dict() -> None:
+    # The same parser serves the netlist walk (demo_build.netlist_crossings).
+    assert cdc.role_of({cdc.CDC_ATTR: "sync ", "keep": "00000000000000000000000000000001"}) == (
+        cdc.CDC_SYNC
+    )
+    assert cdc.role_of({"keep": "1"}) is None
+    assert cdc.role_of({cdc.CDC_ATTR: ""}) is None
+    with pytest.raises(ValueError, match="unknown crossing role 'maybe'"):
+        cdc.role_of({cdc.CDC_ATTR: "maybe"})

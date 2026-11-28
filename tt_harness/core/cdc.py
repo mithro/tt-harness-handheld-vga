@@ -108,10 +108,18 @@ def mark(signal: Signal, role: str) -> Signal:
 
 
 def role_of(attrs) -> str | None:
-    """The crossing role in a set of Migen attributes, or None."""
-    roles = [v for a in attrs if isinstance(a, tuple) and a[0] == CDC_ATTR for v in a[1:]]
+    """The crossing role in a set of attributes, or None: Migen's (a set of tuples, as `mark`
+    adds them) or a Yosys JSON netlist's (a dict of attribute name to value, on a net or a
+    cell). `ValueError` for more than one role or a role that is not in `CDC_ROLES`."""
+    if isinstance(attrs, dict):
+        value = str(attrs.get(CDC_ATTR, "")).strip()
+        roles = [value] if value else []
+    else:
+        roles = [v for a in attrs if isinstance(a, tuple) and a[0] == CDC_ATTR for v in a[1:]]
     if len(roles) > 1:
         raise ValueError(f"a register has more than one crossing role: {roles}")
+    if roles and roles[0] not in CDC_ROLES:
+        raise ValueError(f"unknown crossing role {roles[0]!r}; known: {', '.join(CDC_ROLES)}")
     return roles[0] if roles else None
 
 
