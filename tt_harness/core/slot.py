@@ -172,7 +172,7 @@ from migen import (
 )
 from migen.genlib.cdc import MultiReg
 
-from tt_harness.core.cdc import CDC_SOURCE, AsyncClearFlop, MultiBitCrossing, mark
+from tt_harness.core.cdc import CDC_SOURCE, KEEP_ATTR, AsyncClearFlop, MultiBitCrossing, mark
 from tt_harness.core.clocking import ProjectClock
 from tt_harness.core.gamepad import FRAME_RATE_HZ, GamepadEmulator
 
@@ -234,6 +234,10 @@ class ProjectSlot(Module):
         self.gamepad = None
 
         self.clock_domains.cd_project = cd = ClockDomain("project", reset_less=True)
+        # The net on the project's clock pin keeps its name in Yosys (flattening would
+        # otherwise leave only the project's own names for it), so the input gate can name
+        # the clock its input flops must be on.
+        cd.clk.attr.add(KEEP_ATTR)
         sd = self.sync.project
 
         # The control word and the gamepad buttons: one handshake each.

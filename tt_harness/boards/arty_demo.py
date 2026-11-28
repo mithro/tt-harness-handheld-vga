@@ -32,9 +32,10 @@ from litex.build.xilinx.vivado import _build_xdc
 from litex_boards.platforms import digilent_arty
 from migen import ClockDomain, If, Instance, Module, Signal
 
+from tt_harness import input_gate
 from tt_harness.boards import arty
 from tt_harness.core import cdc
-from tt_harness.core.slot import ProjectSlot
+from tt_harness.core.slot import PROJECT_INSTANCE, ProjectSlot
 from tt_harness.manifest import Project
 from tt_harness.soc import core, firmware
 
@@ -46,6 +47,10 @@ OSC_HZ = 100_000_000
 SYS_CLK_FREQ = 50_000_000
 FB_SIZE = (320, 240)  # a quarter of 640x480
 POR_CLOCKS = 15
+# Block RAM of the XC7A35T: 50 36 Kb tiles (each one RAMB36 or two RAMB18; DS180).
+# nextpnr-xilinx 0.8.2 offers 75 (its 'Device utilisation' for xc7a35tcsg324-1), so the build
+# checks this figure itself.
+BLOCK_RAM_TILES = 50
 OSC_BUFG = "osc_bufg"
 SYS_BUFG = "sys_bufg"
 CLOCK_ATTR = "tt_clock"
@@ -117,7 +122,7 @@ class Generated:
     gateware: Path  # the directory of `top_v` and the memory init files it reads
     pins_xdc: Path  # pins and IO standards (and, for Vivado, the configuration voltage)
     soc: core.HarnessSoC
-    project_clock_net: str  # the net on the project's clock pin: the BUFGCE output
+    project_clock_net: str  # the net on the project's clock pin (the BUFGCE output)
     firmware_image: Path
 
 
@@ -139,7 +144,7 @@ def generate(project: Project, demo_json: bytes, toolchain: str, out_dir: Path) 
         compile_gateware=False,
         build_bundle=False,
     )
-    vns = builder.build(run=False, build_name=TOP, special_overrides=cdc.special_overrides())
+    builder.build(run=False, build_name=TOP, special_overrides=cdc.special_overrides())
     gateware = Path(builder.gateware_dir)
     for path in gateware.iterdir():
         if path.suffix in (".xdc", ".tcl", ".sh") or path.name == "Makefile":
@@ -161,6 +166,8 @@ def generate(project: Project, demo_json: bytes, toolchain: str, out_dir: Path) 
         gateware=gateware,
         pins_xdc=pins,
         soc=soc,
-        project_clock_net=vns.get_name(soc.core.slot.clock.clk),
+        project_clock_net=input_gate.instance_connections(top_v.read_text(), PROJECT_INSTANCE)[
+            "clk"
+        ],
         firmware_image=builder.image,
     )
