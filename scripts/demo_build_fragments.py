@@ -70,7 +70,9 @@ def _slim_netlist(netlist: dict, nets: dict[str, str]) -> dict:
                 return
             bit = cell["connections"].get("I", [None])[0]
 
-    for net_name in nets.values():
+    # A net tied to a constant is removed by Yosys; the input gate reads its absence.
+    present = [n for n in nets.values() if n in module["netnames"]]
+    for net_name in present:
         for bit in module["netnames"][net_name]["bits"]:
             name = driver.get(bit)
             if name is None:
@@ -85,7 +87,7 @@ def _slim_netlist(netlist: dict, nets: dict[str, str]) -> dict:
                 if clear is not None:
                     keep.add(clear)
     bits = {b for name in keep for conn in cells[name]["connections"].values() for b in conn} | {
-        b for n in nets.values() for b in module["netnames"][n]["bits"]
+        b for n in present for b in module["netnames"][n]["bits"]
     }
     return {
         "comment": "Yosys netlist of arty_demo cut by scripts/demo_build_fragments.py",
