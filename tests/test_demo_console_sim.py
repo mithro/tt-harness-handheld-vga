@@ -75,7 +75,7 @@ def test_sim_console_atspeed_crc_equals_the_reference(tmp_path: Path) -> None:
     with sim.start(src, demo(project), N, max_cycles=400_000_000, out_dir=tmp_path) as session:
         console = demo_console.Console(session, time_scale=SIM_SLOWDOWN)
         try:
-            boot = console.wait_boot(1.0)
+            boot = console.wait_boot(1.0, 1.0)
             assert boot.ok and boot.project == project.id
             assert (boot.clock_hz, boot.fb_width, boot.fb_height) == (25_175_000, 320, 240)
 

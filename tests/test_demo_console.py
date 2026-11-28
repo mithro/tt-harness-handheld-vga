@@ -35,16 +35,32 @@ CLOCKS = len(DUMP)  # N of the boot at-speed check: the whole reference
 BOARD = run.Board(host="ps1.fpgas.online", port=10722, uart=UART)
 ERROR_PATTERN = 0x79
 
-BOOT_OK = (
+BOOT_HEAD = (
     f"boot project={ID} sys_hz=50000000 clock_hz=25175000 fb_width=320 fb_height=240 "
     "demo_json_bytes=130\n"
     "demo ok projects=1 steps=0\n"
+)
+BOOT_TAIL = (
     "state t_ms=0 entry=0 address=1 subtile=0\n"
     "state t_ms=0 ena=1\n"
     "state t_ms=0 clock_hz=25175000\n"
     "state t_ms=0 ui_in=0\n"
     "state t_ms=0 rst_n=1 source=enable\n"
 )
+
+
+def boot_ok(check: str) -> str:
+    """The boot report of a build that accepted demo.json, with `check` (the boot at-speed
+    check's line, and its `error msg=` line when it did not run) after `demo ok`."""
+    return BOOT_HEAD + check + BOOT_TAIL
+
+
+def check_ok(samples: bytes, crc: int | None = None) -> str:
+    """The boot check's line for N = len(samples) (the reference's clocks)."""
+    crc = zlib.crc32(samples) if crc is None else crc
+    return f"atspeed t_ms=4 clocks={len(samples)} status=ok crc=0x{crc:08x}\n"
+
+
 BOOT_REFUSED = (
     f"boot project={ID} sys_hz=50000000 clock_hz=25175000 fb_width=320 fb_height=240 "
     "demo_json_bytes=130\n"
@@ -67,7 +83,7 @@ class FakeFirmware:
     def __init__(
         self,
         *,
-        boot: str = BOOT_OK,
+        boot: str | None = None,
         samples: bytes = DUMP,
         crc: int | None = None,
         picture: Picture | None = None,
@@ -77,6 +93,8 @@ class FakeFirmware:
         noise: str = NOISE,
         modes_before: tuple[str, ...] = (),
     ) -> None:
+        if boot is None:  # the firmware's boot check gave the CRC `atspeed` answers
+            boot = boot_ok(check_ok(samples, crc))
         self.out = bytearray(boot.encode())
         self.pending = bytearray()
         self.samples = samples
@@ -302,7 +320,7 @@ def test_an_unanswered_command_is_a_console_error() -> None:
             return b""
 
     console = Console(Silent(), time_scale=1.0)
-    console.wait_boot(1.0)
+    console.wait_boot(1.0, 1.0)
     with pytest.raises(ConsoleError, match="no answer"):
         console.seg(0.5)
 
@@ -325,7 +343,7 @@ def test_a_refused_demo_shows_sevenseg_error_and_runs_nothing(tmp_path: Path) ->
 def test_press_sends_the_gamepad_word(tmp_path: Path) -> None:
     fw = FakeFirmware()
     console = Console(fw, time_scale=1.0)
-    console.wait_boot(1.0)
+    console.wait_boot(1.0, 1.0)
     pressed = console.press((("a", "start"),), 250, 1.0)
     word = gamepad_bits((("a", "start"),))
     assert fw.commands == [f"press 0x{word:06x} 250"]
@@ -338,7 +356,7 @@ def test_fb_reads_the_block_whatever_bytes_it_holds() -> None:
     # Pixel values 10 and 13 are "\n" and "\r": the block is read by length, not by line.
     pic = Picture(320, 240, bytes([10, 13, 0, 63] * (320 * 240 // 4)))
     console = Console(FakeFirmware(picture=pic), time_scale=1.0)
-    console.wait_boot(1.0)
+    console.wait_boot(1.0, 1.0)
     assert console.fb(1.0) == pic
 
 
@@ -631,3 +649,64 @@ def test_wait_mode_spaces_its_polls_in_wall_time(monkeypatch) -> None:
     mode = demo_console.wait_mode(Console(fw, time_scale=400.0), 5.0)
     assert mode.status == "ok"
     assert slept == [demo_console.MODE_POLL_S] * 3
+
+
+# fix round 2 -------------------------------------------------------------------------------
+
+
+def test_the_boot_line_is_read_within_the_check_s_time_limit(tmp_path: Path) -> None:
+    # A long N: the boot line may come up to atspeed_limit_ms after `demo ok`.
+    n = 4_000_000_000
+    build = _build(tmp_path, atspeed_clocks=n)
+    want = limits.atspeed_limit_ms(n, CLOCK_HZ) / 1000 + demo_console.COMMAND_TIMEOUT_S
+    assert demo_console.boot_check_wait_s(build) == want
+    assert want > 150  # 4e9 clocks at 25.175 MHz is 159 s
+
+    fw = FakeFirmware(boot=boot_ok(f"atspeed t_ms=158900 clocks={n} status=ok crc=0x00000001\n"))
+    boot = Console(fw, time_scale=1.0).wait_boot(1.0, want)
+    assert boot.check == demo_console.BootCheck(158900, n, "ok", 1, None)
+
+
+def test_a_boot_line_that_never_comes_is_a_console_error() -> None:
+    fw = FakeFirmware(boot=BOOT_HEAD)  # `demo ok` and then nothing
+    with pytest.raises(ConsoleError, match="no boot at-speed report"):
+        Console(fw, time_scale=1.0).wait_boot(1.0, 0.05)
+
+
+def test_the_boot_line_and_the_answer_agree_exact(tmp_path: Path) -> None:
+    result = checks(tmp_path, FakeFirmware())
+    assert result.boot.check.status == "ok"
+    assert result.atspeed.kind == "exact"
+
+
+def test_a_boot_crc_unlike_the_answer_is_inconclusive_with_both(tmp_path: Path) -> None:
+    fw = FakeFirmware(boot=boot_ok(check_ok(DUMP, crc=0x12345678)))
+    result = checks(tmp_path, fw)
+    v = result.atspeed
+    assert v.kind == "inconclusive" and "disagree" in v.detail
+    assert "crc=0x12345678" in v.detail and f"crc=0x{zlib.crc32(DUMP):08x}" in v.detail
+
+
+def test_a_boot_check_that_did_not_run_is_inconclusive_with_its_reason(tmp_path: Path) -> None:
+    why = "no at-speed check: project has run since configuration"
+    line = f"atspeed t_ms=1 clocks={CLOCKS} status=not_run\nerror msg={why}\n"
+    fw = FakeFirmware(boot=boot_ok(line), errors={"atspeed": why})
+    result = checks(tmp_path, fw)
+    assert result.boot.check == demo_console.BootCheck(1, CLOCKS, "not_run", None, why)
+    v = result.atspeed
+    assert v.kind == "inconclusive" and v.detail == f"the boot at-speed check did not run: {why}"
+
+
+def test_a_not_run_boot_line_against_a_crc_answer_is_inconclusive(tmp_path: Path) -> None:
+    line = f"atspeed t_ms=1 clocks={CLOCKS} status=not_run\nerror msg=it did not finish\n"
+    result = checks(tmp_path, FakeFirmware(boot=boot_ok(line)))
+    v = result.atspeed
+    assert v.kind == "inconclusive" and "disagree" in v.detail
+    assert "it did not finish" in v.detail and "answered crc=0x" in v.detail
+
+
+def test_another_reason_in_the_answer_is_inconclusive_with_both(tmp_path: Path) -> None:
+    line = f"atspeed t_ms=1 clocks={CLOCKS} status=not_run\nerror msg=reason one\n"
+    fw = FakeFirmware(boot=boot_ok(line), errors={"atspeed": "reason two"})
+    v = checks(tmp_path, fw).atspeed
+    assert v.kind == "inconclusive" and "reason one" in v.detail and "reason two" in v.detail

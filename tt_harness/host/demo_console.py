@@ -54,7 +54,7 @@ from tt_harness.demo_build import DemoBuildResult
 from tt_harness.host import readback
 from tt_harness.host.readback import BlockError, FramebufferMatch, Picture
 from tt_harness.soc import core
-from tt_harness.soc.limits import COMMAND_MAX, MAX_MS
+from tt_harness.soc.limits import COMMAND_MAX, MAX_MS, atspeed_limit_ms
 from tt_harness.verdict import Reference, Verdict, compare_crc
 
 BAUD = core.UART_BAUD
@@ -92,6 +92,17 @@ class CommandError(ConsoleError):
 
 
 @dataclass(frozen=True)
+class BootCheck:
+    """The firmware's boot at-speed check, as its `atspeed t_ms=...` line reported it."""
+
+    t_ms: int
+    clocks: int
+    status: Literal["ok", "not_run"]
+    crc: int | None  # with `ok`
+    reason: str | None  # with `not_run`: the `error msg=` line after it
+
+
+@dataclass(frozen=True)
 class Boot:
     project: str
     sys_hz: int
@@ -100,6 +111,7 @@ class Boot:
     fb_height: int
     demo_json_bytes: int
     errors: tuple[str, ...]  # the firmware's messages when it refused demo.json; empty if not
+    check: BootCheck | None  # None when demo.json was refused (the firmware runs none)
 
     @property
     def ok(self) -> bool:
@@ -300,9 +312,11 @@ class Console:
 
     # the boot
 
-    def wait_boot(self, timeout_s: float) -> Boot:
+    def wait_boot(self, timeout_s: float, check_s: float) -> Boot:
         """The `boot` line and the firmware's verdict on demo.json, up to the release of reset
-        (`state ... source=enable`) or the `error display` line."""
+        (`state ... source=enable`) or the `error display` line. `timeout_s` is for the boot
+        up to `demo ...` and again for the rest after the boot at-speed check's line, which
+        must come within `check_s` of `demo ok`."""
         deadline = self.deadline(timeout_s)
         what = f"no boot report within {timeout_s:.0f} s"
         while not (line := self._line(deadline, what)).startswith("boot "):
@@ -312,11 +326,13 @@ class Console:
         head = [f["project"]] + [_int(f[k], line) for k in keys[1:]]
         line = self._line(deadline, what)
         if line.startswith("demo ok "):
+            check = self._boot_check(self.deadline(check_s), check_s)
+            deadline = self.deadline(timeout_s)
             while not (line := self._line(deadline, what)).startswith("state ") or (
                 not line.endswith(" rst_n=1 source=enable")
             ):
                 pass
-            return Boot(*head, errors=())
+            return Boot(*head, errors=(), check=check)
         if not line.startswith("demo error "):
             raise ConsoleError(f"after the boot line: {line!r}")
         count = _int(_fields(line.removeprefix("demo "), ("count",))["count"], line)
@@ -330,7 +346,27 @@ class Console:
             pass
         if count == 0:
             raise ConsoleError("demo error with no messages")
-        return Boot(*head, errors=tuple(errors))
+        return Boot(*head, errors=tuple(errors), check=None)
+
+    def _boot_check(self, deadline: float, check_s: float) -> BootCheck:
+        what = f"no boot at-speed report within {check_s:.1f} s of demo ok"
+        while not (line := self._line(deadline, what)).startswith("atspeed "):
+            pass
+        status = dict(p.partition("=")[::2] for p in line.split()[1:]).get("status")
+        if status == "ok":
+            f = _fields(line, ("t_ms", "clocks", "status", "crc"))
+            crc = _int(f["crc"], line)
+            reason = None
+        elif status == "not_run":
+            f = _fields(line, ("t_ms", "clocks", "status"))
+            crc = None
+            msg = self._line(deadline, what)
+            if not msg.startswith("error msg="):
+                raise ConsoleError(f"after {line!r}: expected its reason, got {msg!r}")
+            reason = unescape(msg.removeprefix("error msg="))
+        else:
+            raise ConsoleError(f"unknown status in {line!r}")
+        return BootCheck(_int(f["t_ms"], line), _int(f["clocks"], line), status, crc, reason)
 
     # commands
 
@@ -375,7 +411,8 @@ class Console:
         return lines[0]
 
     def atspeed(self, clocks: int, timeout_s: float) -> int:
-        """Run the at-speed check over `clocks` project clocks; its CRC-32."""
+        """The CRC-32 of the firmware's boot at-speed check over `clocks` project clocks (the
+        stored result: nothing runs). `CommandError` when it ran another N or did not run."""
         if type(clocks) is not int or not 1 <= clocks < 2**32:
             raise ValueError(f"clocks must be 1..2**32-1, not {clocks!r}")
         line = self._one(f"atspeed {clocks}", timeout_s)
@@ -465,6 +502,15 @@ def capture_difference(mode: Mode, capture: readback.Capture) -> str | None:
 # one run -------------------------------------------------------------------------------------
 
 
+def boot_check_wait_s(build: DemoBuildResult) -> float:
+    """How long after `demo ok` the boot at-speed check's line may come, in firmware
+    seconds: the firmware's own time limit for it (`limits.atspeed_limit_ms`), plus
+    `COMMAND_TIMEOUT_S` for the clock to start and the check to take the reset over."""
+    if build.clock_hz == 0:
+        return COMMAND_TIMEOUT_S  # the firmware reports at once that it did not run
+    return atspeed_limit_ms(build.atspeed_clocks, build.clock_hz) / 1000 + COMMAND_TIMEOUT_S
+
+
 def _match(
     picture: Picture, mode: Mode, span: bytes, clock_hz: int, build: DemoBuildResult
 ) -> FramebufferMatch:
@@ -498,6 +544,37 @@ def _inconclusive(detail: str) -> Verdict:
     return Verdict("inconclusive", None, detail)
 
 
+def _boot_said(check: BootCheck) -> str:
+    if check.status == "ok":
+        return f"clocks={check.clocks} status=ok crc=0x{check.crc:08x}"
+    return f"clocks={check.clocks} status=not_run ({check.reason})"
+
+
+def _atspeed_verdict(
+    check: BootCheck,
+    n: int,
+    crc: int | None,
+    error: str | None,
+    span: bytes,
+    build: DemoBuildResult,
+) -> Verdict:
+    """The at-speed verdict from the boot line (`check`) and the `atspeed N` answer (`crc`,
+    or the `error` message): `compare_crc` only when both say the same CRC of N clocks."""
+    answer = f"crc=0x{crc:08x}" if crc is not None else f"error ({error})"
+    both = f"the boot line says {_boot_said(check)}; atspeed {n} answered {answer}"
+    if check.clocks != n:
+        return _inconclusive(f"the boot check ran another N: {both}")
+    if check.status == "ok" and crc is not None:
+        if crc != check.crc:
+            return _inconclusive(f"the boot line and the answer disagree: {both}")
+        return compare_crc(crc, span, build.prescreen_flagged)
+    if check.status == "not_run" and crc is None:
+        if error != check.reason:
+            return _inconclusive(f"the boot line and the answer disagree: {both}")
+        return _inconclusive(f"the boot at-speed check did not run: {check.reason}")
+    return _inconclusive(f"the boot line and the answer disagree: {both}")
+
+
 def run_checks(
     console: Console, build: DemoBuildResult, reference: Reference, out_dir: Path
 ) -> DemoRunResult:
@@ -511,7 +588,7 @@ def run_checks(
     span = reference.samples[:n]
     reference_crc = zlib.crc32(span)
     try:
-        boot = console.wait_boot(BOOT_TIMEOUT_S)
+        boot = console.wait_boot(BOOT_TIMEOUT_S, boot_check_wait_s(build))
         if boot.project != build.project:
             raise ConsoleError(f"the board runs {boot.project}, the build is {build.project}")
         sevenseg = console.seg(COMMAND_TIMEOUT_S)
@@ -538,9 +615,12 @@ def run_checks(
             else:
                 try:
                     crc = console.atspeed(n, COMMAND_TIMEOUT_S)
-                    atspeed = compare_crc(crc, span, build.prescreen_flagged)
+                except CommandError as e:
+                    atspeed = _atspeed_verdict(boot.check, n, None, e.message, span, build)
                 except ConsoleError as e:
                     atspeed = _inconclusive(f"the at-speed check gave no CRC: {e}")
+                else:
+                    atspeed = _atspeed_verdict(boot.check, n, crc, None, span, build)
             fb_s = (boot.fb_width * boot.fb_height + 64) * 10 / BAUD
             try:
                 picture = console.fb(fb_s * 1.5 + FB_FRAME_WAIT_S + COMMAND_TIMEOUT_S)
