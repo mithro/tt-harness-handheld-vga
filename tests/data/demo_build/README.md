@@ -22,10 +22,10 @@ run at that clock to build the second required frequency.
 Made by [`scripts/demo_build_fixtures.py`](../../../scripts/demo_build_fixtures.py) with
 [Yosys](https://github.com/YosysHQ/yosys) `synth_xilinx`, as the openXC7 flow runs it.
 
-| File | Marked crossing | Read through an alias | Unmarked crossing |
-|---|---|---|---|
-| [`yosys-crossing-good.json`](yosys-crossing-good.json) | one `MultiBitCrossing` | its `dst` | none |
-| [`yosys-crossing-bad.json`](yosys-crossing-bad.json) | one `MultiBitCrossing` | its `dst` | a `project` counter read by a `sys` register |
+| File | Marked crossing | Read through an alias | Unmarked source | Unmarked reader |
+|---|---|---|---|---|
+| [`yosys-crossing-good.json`](yosys-crossing-good.json) | one `MultiBitCrossing` | its `dst` | none | none |
+| [`yosys-crossing-bad.json`](yosys-crossing-bad.json) | one `MultiBitCrossing` | its `dst` | `project` counter | `sys` register |
 
 ## Fragments of a real build
 
@@ -35,13 +35,20 @@ dvd_screensaver build at 25.175 MHz (after block RAM cut (a)), one directory per
 | File | Toolchain | Source | Kept |
 |---|---|---|---|
 | [`vivado-facts.log`](vivado-facts.log) | [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) 2025.2 | the build log | the `tt-harness` fact lines |
-| [`vivado-check-timing.rpt`](vivado-check-timing.rpt) | Vivado 2025.2 | `check_timing -verbose` | all but four header lines |
+| [`vivado-check-timing.rpt`](vivado-check-timing.rpt) | Vivado 2025.2 | [`check_timing -verbose`](../../../tt_harness/demo_build.py) | all but four header lines |
 | [`vivado-project-inputs.rpt`](vivado-project-inputs.rpt) | Vivado 2025.2 | the input gate's report | all |
-| [`vivado-utilization.rpt`](vivado-utilization.rpt) | Vivado 2025.2 | `report_utilization` | all but four header lines |
-| [`nextpnr.log`](nextpnr.log) | [openXC7](https://github.com/openXC7) 0.8.2 | the nextpnr-xilinx log | the clock lines of the pre-pack script and the timing and utilisation lines |
-| [`yosys-utilization.txt`](yosys-utilization.txt) | Yosys 0.71+77 | `stat` | all |
-| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist | the project inputs' drivers with their clock chains and clears |
-| [`dvd-top-instance.v`](dvd-top-instance.v) | LiteX | the generated top | the project instance and its input nets' `assign`s |
+| [`vivado-utilization.rpt`](vivado-utilization.rpt) | Vivado 2025.2 | [`report_utilization`](../../../tt_harness/demo_build.py) | all but four header lines |
+| [`nextpnr.log`](nextpnr.log) | [openXC7](https://github.com/openXC7) 0.8.2 | the pre-pack script | `tt-harness clock:` lines |
+| [`nextpnr.log`](nextpnr.log) | openXC7 0.8.2 | [nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx) | `Max frequency` lines |
+| [`nextpnr.log`](nextpnr.log) | openXC7 0.8.2 | nextpnr-xilinx | `Max delay` lines |
+| [`nextpnr.log`](nextpnr.log) | openXC7 0.8.2 | nextpnr-xilinx | `Routing complete.` line |
+| [`nextpnr.log`](nextpnr.log) | openXC7 0.8.2 | nextpnr-xilinx | `Device utilisation` block |
+| [`yosys-utilization.txt`](yosys-utilization.txt) | [Yosys](https://github.com/YosysHQ/yosys) 0.71+77 | [`stat`](https://yosyshq.readthedocs.io/projects/yosys/en/latest/cmd/index_passes_status.html#stat-print-some-statistics) | all |
+| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist | project input drivers |
+| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist | project input clock chains |
+| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist | project input clear drivers |
+| [`dvd-top-instance.v`](dvd-top-instance.v) | [LiteX](https://github.com/enjoy-digital/litex) | the generated top | the project instance |
+| [`dvd-top-instance.v`](dvd-top-instance.v) | LiteX | the generated top | the input nets' `assign`s |
 
 ## A build over the XC7A35T
 
@@ -56,7 +63,8 @@ RAMB36 and 37 RAMB18 (52.5 block RAM tiles, over the part's 50), so the part gat
 ## MMCM dividers
 
 Cut by [`scripts/demo_build_mmcm_fixtures.py`](../../../scripts/demo_build_mmcm_fixtures.py)
-from bitstreams written by openXC7 0.8.2 and decoded with `bit2fasm`.
+from bitstreams written by openXC7 0.8.2 and decoded with `bit2fasm`
+([Project X-Ray](https://github.com/f4pga/prjxray)).
 
 | File | Content | From |
 |---|---|---|

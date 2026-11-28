@@ -125,11 +125,12 @@ With `clock_hz` 0 the SoC has no MMCM and the slot ties the project clock net to
 (`assign project_clk = 1'd0;` in the generated top, which the build requires). The gates
 then run as follows.
 
-| Gate | Vivado requires | openXC7 requires |
+| Gate | [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) requires | [openXC7](https://github.com/openXC7) requires |
 |---|---|---|
-| clocks constrained | exactly `osc` and `sys` | a `ctx.addClock` for exactly `osc` and `sys` |
-| MMCM in the netlist | no MMCME2_ADV cell | no clock buffer driven by an MMCM |
-| untimed endpoints | only those `check_timing` lists "due to constant clock" | only those on `$PACKER_VCC_NET` or `$PACKER_GND_NET` |
+| clocks constrained | exactly `osc` and `sys` | exactly `osc` and `sys` |
+| clock constraint | [`VIVADO_CLOCKS`](../tt_harness/demo_scripts.py) | [`ctx.addClock`](https://github.com/openXC7/nextpnr-xilinx/blob/bc9b234634cf80756b04ad4ea5f8e7a83293c425/common/arch_pybindings_shared.h#L15-L16) |
+| MMCM in the netlist | none | no clock buffer driven by an MMCM |
+| untimed endpoints | [`check_timing`](../tt_harness/demo_build.py)'s "due to constant clock" | nextpnr-xilinx's [constant nets](https://github.com/openXC7/nextpnr-xilinx/blob/bc9b234634cf80756b04ad4ea5f8e7a83293c425/xilinx/pack.cc#L922-L942) |
 | crossings | none | none |
 | project input driver | a constant or a flip-flop | a constant or a flip-flop |
 | project input flip-flop clock | `<const0>` on `C` | the constant bit `0` on `C` |
@@ -140,10 +141,15 @@ then run as follows.
 `<const0>` is Vivado's ground net; `input_gate.yosys_constant_clocks` gives a Yosys
 constant-0 clock bit the same name, so one check serves both flows. The record's
 `limitations` say that the 0.1% check and the crossing budget do not apply, and that the
-flip-flops on the constant clock are not timed. nextpnr-xilinx packs that clock as its
-constant net `$PACKER_VCC_NET` and times it at its 12 MHz default; its
-lines are skipped only in a stopped build, and written to `build.log`. The dvd_screensaver build at
-`clock_hz` 0 (2026-11-29) passed in Vivado with 21 such endpoints.
+flip-flops on the constant clock are not timed. The dvd_screensaver build at `clock_hz` 0
+(2026-11-29) passed in Vivado with 21 such endpoints.
+
+[nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx) packs the constant clock onto
+one of its two [constant nets](https://github.com/openXC7/nextpnr-xilinx/blob/bc9b234634cf80756b04ad4ea5f8e7a83293c425/xilinx/pack.cc#L922-L942) (`$PACKER_VCC_NET` in the dvd_screensaver build) and
+times that net at its 12 MHz default. The timing gate refuses a timed clock net it did not
+constrain, so a running build fails on such a net. A stopped build has no project clock to
+constrain: there the gate ignores the constant nets' `Max frequency` and `Max delay` lines
+and notes them in `build.log` as not timed.
 
 The crossing rules are in [`docs/cdc-constraints.md`](cdc-constraints.md). No false path and
 no clock group is set in either flow; the constraints LiteX writes are deleted.
