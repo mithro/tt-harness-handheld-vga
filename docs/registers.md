@@ -119,7 +119,7 @@ The boot at-speed check, after `demo ok`.
 | `t_ms` | when it ended |
 | `clocks` | `info_atspeed_clocks` |
 | `status` | `ok` or `not_run` |
-| `crc` | `atspeed_crc`: `0x` and eight hex digits (only with `ok`) |
+| `crc` | `atspeed_crc` as `0xXXXXXXXX` (only with `ok`) |
 
 With `not_run` an `error msg=` line follows with the reason.
 
@@ -155,11 +155,11 @@ One line, once the project is held off (see "The error pattern"):
 
 | Field | Value |
 | --- | --- |
-| `sevenseg_error` | `sevenseg_error` read back, decimal |
+| `sevenseg_error` | `sevenseg_error` read back in decimal |
 | `ena` | `slot_ena` read back |
 | `rst_n` | `slot_rst_n` read back |
 | `clock_enable` | `slot_clock_enable` read back |
-| `ui_in` | `slot_ui_in` read back, decimal |
+| `ui_in` | `slot_ui_in` read back in decimal |
 
 #### `state`, the selection
 
@@ -179,7 +179,7 @@ One field after `t_ms`, the value the runner wrote:
 | `ena` | `1` |
 | `clock_hz` | the requested clock |
 | `ui_in` | decimal |
-| `gamepad` | the report word: `0x` and six hex digits |
+| `gamepad` | the report word as `0xXXXXXX` |
 | `rst_n` | the level |
 
 #### `state`, the release after the selection
@@ -264,7 +264,7 @@ line. The host side is
 | `mode` | one `mode` line | answered |
 | `fb` | the block | answered |
 | `seg` | one `seg` line | answered |
-| `state` | one `state` line, all fields | answered |
+| `state` | one `state` line with all fields | answered |
 | `press 0xWWWWWW MS` | one `press` line | refused |
 
 "Held off" is the firmware after it refused `demo.json` (see "The error pattern"): it goes on
@@ -285,7 +285,7 @@ at-speed check; nothing runs.
 | Field | Value |
 | --- | --- |
 | `clocks` | `N` |
-| `crc` | `atspeed_crc`: `0x` and eight hex digits |
+| `crc` | `atspeed_crc` as `0xXXXXXXXX` |
 
 #### The boot at-speed check
 
@@ -332,15 +332,15 @@ The last `mode` line the firmware printed, again, with its own `t_ms`. Before th
 
 The framebuffer as one binary block, all numbers little-endian, then `ok`:
 
-| Offset | Bytes | Field |
-| --- | --- | --- |
-| 0 | 4 | `TTFB` |
-| 4 | 1 | version, 1 |
-| 5 | 2 | width, `info_fb_width` |
-| 7 | 2 | height, `info_fb_height` |
-| 9 | 4 | length, width × height |
-| 13 | length | pixels, `vga_readback_data` from address 0 up |
-| 13 + length | 4 | CRC-32 (zlib's) of offsets 4 to 13 + length − 1 |
+| Offset | Bytes | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 4 | magic | `TTFB` |
+| 4 | 1 | version | 1 |
+| 5 | 2 | width | `info_fb_width` |
+| 7 | 2 | height | `info_fb_height` |
+| 9 | 4 | length | width × height |
+| 13 | length | pixels | `vga_readback_data` from address 0 up |
+| 13 + length | 4 | CRC-32 | zlib CRC-32 of offsets 4 to 13 + length − 1 |
 
 With the project clock running and a signal, the firmware first waits for two changes of
 `vga_frames` (at most 200 ms, else `error`), then clears `slot_clock_enable` while it sends,
@@ -361,7 +361,7 @@ cut short or with a bad CRC is a `BlockError`.
 | `f` | `sevenseg_duty` byte 5 |
 | `g` | `sevenseg_duty` byte 6 |
 | `dp` | `sevenseg_duty` byte 7 |
-| `sevenseg_error` | `sevenseg_error`, decimal |
+| `sevenseg_error` | `sevenseg_error` in decimal |
 
 #### `state`
 
@@ -371,9 +371,9 @@ cut short or with a bad CRC is a `BlockError`.
 | `ena` | `slot_ena` |
 | `rst_n` | `slot_rst_n` |
 | `clock_enable` | `slot_clock_enable` |
-| `ui_in` | `slot_ui_in`, decimal |
+| `ui_in` | `slot_ui_in` in decimal |
 | `gamepad_enable` | `gamepad_enable` |
-| `gamepad` | `gamepad_buttons`: `0x` and six hex digits |
+| `gamepad` | `gamepad_buttons` as `0xXXXXXX` |
 | `locked` | `slot_status.locked` |
 | `running` | `slot_status.clock_running` |
 
@@ -388,7 +388,7 @@ overwrites it.
 
 | Field | Value |
 | --- | --- |
-| `gamepad` | the word: `0x` and six hex digits |
+| `gamepad` | the word as `0xXXXXXX` |
 | `ms` | `MS` |
 | `until_ms` | the time of the release |
 
@@ -401,9 +401,20 @@ nothing written to `slot_ui_in`, so the project's inputs stay at their reset val
 side shows; the pattern never reaches the project. `sevenseg_error` is 0 while there is no
 error.
 
-| Constant | Value | Segments |
-| --- | --- | --- |
-| `SEVENSEG_ERROR_PATTERN` ([`main.c`](../firmware/main.c)) | `0x79` | `E`: a, d, e, f, g |
+| Constant | Source | Value | Shows |
+| --- | --- | --- | --- |
+| `SEVENSEG_ERROR_PATTERN` | [`main.c`](../firmware/main.c) | `0x79` | `E` |
+
+| Segment | Lit in `E` |
+| --- | --- |
+| a | yes |
+| b | no |
+| c | no |
+| d | yes |
+| e | yes |
+| f | yes |
+| g | yes |
+| dp | no |
 
 <!-- BEGIN GENERATED CSR MAP (uv run python -m tt_harness.soc.registers) -->
 

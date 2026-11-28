@@ -82,6 +82,10 @@ uv run tt-harness build-demo tt07/tt_um_tinytapeout_dvd_screensaver \
     --board arty --toolchain vivado    # or openxc7
 ```
 
+It reads the design's shared reference (`TT_REFERENCE_DIR` or `--reference-dir`): the
+reference's `clocks` is N of the firmware's boot at-speed check, built into
+`info_atspeed_clocks` ([`docs/registers.md`](registers.md), "The boot at-speed check").
+
 [`tt_harness/demo_build.py`](../tt_harness/demo_build.py) builds
 [`HarnessSoC`](../tt_harness/soc/core.py) with one project for the Arty A7-35T
 ([`tt_harness/boards/arty_demo.py`](../tt_harness/boards/arty_demo.py)), with the firmware and

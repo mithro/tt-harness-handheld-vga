@@ -62,16 +62,16 @@ marked `board` use a real board and run only with `--board`.
 
 The `tt-harness` command (`uv run tt-harness --help`) has these sub-commands:
 
-| Sub-command | Takes | Prints |
-|---|---|---|
-| `fetch` | a design | its source root |
-| `reference` | a design | the path of its Verilator `uo_out` dump |
-| `build-compare` | a design | the path of its timing-gated compare bitstream |
-| `build-demo` | a design and its `demo.json` | the path of its gated demo bitstream |
-| `verdict` | a design and a UART recording | the verdict, as JSON |
-| `run-compare` | a design and a board | the verdict of a board run, as JSON |
-| `run-demo` | a design, its `demo.json` and a board | the at-speed and framebuffer verdicts of a demo run, as JSON |
-| `pool-sim` | the first test pool | a verdict per design, from simulation |
+| Sub-command | Design | `demo.json` | Board | Other input | Prints |
+|---|---|---|---|---|---|
+| `fetch` | one | no | no | none | source root path |
+| `reference` | one | no | no | none | Verilator `uo_out` dump path |
+| `build-compare` | one | no | no | none | timing-gated compare bitstream path |
+| `build-demo` | one | yes | no | shared reference | gated demo bitstream path |
+| `verdict` | one | no | no | UART recording | verdict JSON |
+| `run-compare` | one | no | yes | shared reference | board run verdict JSON |
+| `run-demo` | one | yes | yes | shared reference | at-speed and framebuffer verdicts JSON |
+| `pool-sim` | first test pool | no | no | none | simulation verdict per design |
 
 One build, with the open flow, after installing the tools:
 
@@ -105,6 +105,7 @@ The sub-commands that also take them as options:
 | `--videos-repo` | `TT_VIDEOS_REPO` | `verdict` |
 | `--videos-repo` | `TT_VIDEOS_REPO` | `run-compare` |
 | `--videos-repo` | `TT_VIDEOS_REPO` | `run-demo` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `build-demo` |
 | `--reference-dir` | `TT_REFERENCE_DIR` | `verdict` |
 | `--reference-dir` | `TT_REFERENCE_DIR` | `run-compare` |
 | `--reference-dir` | `TT_REFERENCE_DIR` | `run-demo` |

@@ -104,9 +104,10 @@ Lessons from capturing real boards (from the `tt-vga-capture` project):
   [e112cdb](https://github.com/mithro/tinytapeout-vga-videos/commit/e112cdb8f01f07872ffb4af39270e5524a42d552);
   "The hash lines did not change, and neither did `hash_offset_basis`"
   ([`docs/consumers.md` at 26b1004](https://github.com/mithro/tinytapeout-vga-videos/blob/26b10048c043b7ab53e3f6f8fac2059740492b6b/docs/consumers.md)).
-  Newer hash files are XXH3-128 over rgb6, `frame_hashes.xxh3-128-rgb6.txt`, in the same
-  `frames/<sampler>/` directories; `consumers.md` ("Hash inputs") defines both methods. This
-  project's framebuffer read-back compares pixels, not hashes
+  `consumers.md` ("Hash inputs") also defines XXH3-128 over rgb6
+  (`frame_hashes.xxh3-128-rgb6.txt`), but at 26b1004 "The archive has no `frames/` subtree.
+  There are no traces, stores, PNGs, pages or `xxh3-128-rgb6` files to download yet"; they
+  come with the re-run of all projects with traces. This project's framebuffer read-back compares pixels, not hashes
   ([`tt_harness/host/readback.py`](../tt_harness/host/readback.py)).
   Since e112cdb the files are in vgacap's hash-file format
   ([frames-format.md](https://github.com/mithro/vgacap/blob/4a3c6701638c67956b54d5dee8f589e89e869b32/docs/frames-format.md)),

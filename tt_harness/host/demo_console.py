@@ -23,15 +23,19 @@ errors are). Nothing else comes between the echo and that last line; the firmwar
 
 `run_checks` is one demo run's checks, in this order: the boot report; `seg` and `state`; if
 the firmware refused `demo.json` nothing else (both verdicts `inconclusive`, and the
-`sevenseg_error` it shows is in the result, never dropped); else `mode` (asked again while it
-is `pending` or `no_signal`, for `MODE_WAIT_S`: the firmware's first report may come before
-the design's first frame), the at-speed check of
-N = the reference's `clocks` (the whole span), and the framebuffer. The at-speed verdict is
-`tt_harness.verdict.compare_crc` (`exact` when the board's CRC equals the CRC of the first N
-reference bytes). The framebuffer is written as a PNG and matched with
-`tt_harness.host.readback.framebuffer_match`. A check the console could not finish (an
-`error` answer, no answer in time, a truncated block, a bad CRC) is `inconclusive` with the
-reason; `seg`, `state` and `mode` are facts the run needs, and failing to get them is a
+`sevenseg_error` it shows is in the result, never dropped); with `clock_hz` 0 only `mode`
+(both verdicts `inconclusive`: the project clock is stopped); else `mode` (asked again while
+it is `pending` or `no_signal`, for `MODE_WAIT_S`: the firmware's first report may come
+before the design's first frame), the result of the firmware's boot at-speed check
+(`atspeed N`, N the reference's `clocks`, the whole span; the build ran it with the
+`atspeed_clocks` it was given, and a build of another N is `inconclusive` without asking),
+and the framebuffer. The at-speed verdict is `tt_harness.verdict.compare_crc` (`exact` when
+the board's CRC equals the CRC of the first N reference bytes). The framebuffer is written
+as a PNG and matched with `tt_harness.host.readback.framebuffer_match`, but only when the
+board shows a known mode with the reference's capture settings (`capture_difference`; else
+`inconclusive` with both). A check the console could not finish (an `error` answer, no
+answer in time, a truncated block, a bad CRC) is `inconclusive` with the reason; `seg`,
+`state` and `mode` are facts the run needs, and failing to get them is a
 `ConsoleError`.
 """
 
