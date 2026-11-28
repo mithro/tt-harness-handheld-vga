@@ -487,3 +487,35 @@ def test_an_unheld_check_after_a_release_lets_the_design_run_first(design: _Sim)
     runs = _runs(out[1])
     first_ena = next(i for i, (r, _) in enumerate(runs) if r[1] == "1")
     assert sum(c for r, c in runs[:first_ena] if r[0] == "1") > 0, runs
+
+
+def test_a_held_start_refused_after_a_finished_check_reports_nothing() -> None:
+    """A finished check, then a held start on the released design: the held start begins
+    nothing, so it gives neither `done` nor `armed` (and so no CRC), and stays `busy` until
+    an abort. Its report says idle for its own `seq`, not the previous check's `fin`."""
+    b = bench()
+    out: dict = {}
+    after: list[tuple[int, int, int]] = []
+
+    def sysgen():
+        yield b.slot.rst_n.eq(1)
+        yield from waits(30)
+        yield from do_check(b, 20, out, "first")
+        yield b.check.hold.eq(1)
+        yield b.check.start.eq(1)
+        yield
+        yield b.check.start.eq(0)
+        yield b.check.hold.eq(0)
+        for _ in range(2000):
+            yield
+            after.append(((yield b.check.done), (yield b.check.armed), (yield b.check.busy)))
+        yield b.check.abort.eq(1)
+        yield
+        yield b.check.abort.eq(0)
+        yield
+        out["after_abort"] = ((yield b.check.busy), (yield b.check.done), (yield b.check.armed))
+
+    run(b, [sysgen()])
+    assert out["first"] == zlib.crc32(toy_bytes(20))
+    assert set(after) == {(0, 0, 1)}, sorted(set(after))
+    assert out["after_abort"] == (0, 0, 0)

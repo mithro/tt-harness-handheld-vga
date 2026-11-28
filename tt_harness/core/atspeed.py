@@ -111,7 +111,8 @@ It is meant for a design that has been in reset since configuration (`rst_n` 0 a
   of FF1 before the override) is 0, and goes to ARM with the reset request `rstq` set at
   that edge: FF1 samples 0 there (release 0) and at every later edge (`rstq` 1), so the
   design stays in reset. A held command that arrives with `release` 1 (the design has been
-  released) begins nothing: `armed` never rises and `busy` stays 1 until an abort.
+  released) begins nothing: its report is {its `seq`, idle}, so neither `done` nor `armed`
+  rises (an earlier check's CRC is never reported for it), and `busy` stays 1 until an abort.
 - ARM reports phase `PHASE_ARMED`, which sets `armed` in `sys`. Software then writes the
   slot's `rst_n` 1. The slot's own sequencing clears the asynchronous request first and then
   delivers release 1; ARM sees it and begins the check at that edge (A) exactly as an unheld
@@ -305,7 +306,8 @@ class AtSpeedCheck(Module):
                     cmd_run & (cmd_seq != last_seq),
                     my_seq.eq(cmd_seq),
                     last_seq.eq(cmd_seq),
-                    If(~cmd_hold, *begin()).Elif(
+                    If(~cmd_hold, *begin())
+                    .Elif(
                         # Held: only a design never released (the delivered release bit is 0,
                         # so FF1 samples 0 at this edge and is held at 0 by `rstq` after
                         # it). Otherwise nothing begins and `armed` never rises.
@@ -313,6 +315,12 @@ class AtSpeedCheck(Module):
                         state.eq(S_ARM),
                         rstq.eq(1),
                         phase.eq(PHASE_ARMED),
+                    )
+                    .Else(
+                        # Refused: the report is {this seq, idle}, as for a cut check. A phase
+                        # left at `fin` from an earlier check would, with the new `my_seq`,
+                        # report that check's CRC as this start's `done`.
+                        phase.eq(PHASE_IDLE),
                     ),
                 ),
             )
