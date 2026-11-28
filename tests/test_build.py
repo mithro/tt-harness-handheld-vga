@@ -518,6 +518,22 @@ def test_build_compare_writes_its_record_on_success(
     }
 
 
+def test_build_compare_leaves_no_bitstream_when_the_record_cannot_be_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_flow(monkeypatch, "openxc7", NEXTPNR_PASS)
+
+    def full_disk(out_dir, board, record):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(build, "write_record", full_disk)
+    s = _counter()
+    with pytest.raises(OSError, match="No space left"):
+        build.build_compare(s.project, s, "arty", "openxc7", tmp_path, clocks=100)
+    assert not list(tmp_path.glob("*.bit"))
+    assert not build.record_path(tmp_path, "arty").exists()
+
+
 def test_build_compare_leaves_no_record_after_a_timing_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -1318,8 +1318,20 @@ def build(
     }
     if found.mmcm_readback is not None:
         record["mmcm_readback"] = found.mmcm_readback
+    # No bitstream is left without its record (one the record does not describe would be
+    # trusted): a failed write removes it.
+    try:
+        write_record(out_dir, record)
+    except BaseException:
+        bitstream.unlink(missing_ok=True)
+        raise
+    return result
+
+
+def write_record(out_dir: Path, record: dict) -> Path:
+    """Write `record` to `record_path(out_dir)`, whole or not at all."""
     path = record_path(out_dir)
     partial = path.with_name(path.name + ".partial")
     partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     partial.rename(path)
-    return result
+    return path

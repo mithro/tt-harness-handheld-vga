@@ -142,13 +142,9 @@ def test_the_vivado_flow_calls_every_gate(tmp_path: Path, monkeypatch, achieved)
     ]
 
 
-@pytest.mark.parametrize("readback", [None, {"COMPENSATION": "INTERNAL"}])
-@pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
-def test_the_build_releases_the_bitstream_only_through_its_gate(
-    tmp_path: Path, monkeypatch, toolchain: str, readback: dict[str, str] | None
-) -> None:
-    # build(): after the flow, the bitstream gate (release_bitstream) in both flows.
-    calls = Calls(monkeypatch)
+def _stopped_build(tmp_path: Path, monkeypatch, toolchain: str, readback, calls: Calls):
+    """`demo_build.build` of a stopped-clock design with the flow, the pre-screen and the
+    generator replaced; the bitstream gate (recorded in `calls`) writes `arty_demo.bit`."""
     monkeypatch.setattr(
         demo_build.prescreen,
         "check",
@@ -183,7 +179,7 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
         needs_sv=False,
     )
     demo = Path(__file__).parent / "data" / "demo_build" / "tt07-dvd-screensaver-0.json"
-    result = demo_build.build(
+    return demo_build.build(
         "tt07/tt_um_tinytapeout_dvd_screensaver",
         demo,
         "arty",
@@ -191,6 +187,16 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
         tmp_path / "out",
         sources=sources,
     )
+
+
+@pytest.mark.parametrize("readback", [None, {"COMPENSATION": "INTERNAL"}])
+@pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
+def test_the_build_releases_the_bitstream_only_through_its_gate(
+    tmp_path: Path, monkeypatch, toolchain: str, readback: dict[str, str] | None
+) -> None:
+    # build(): after the flow, the bitstream gate (release_bitstream) in both flows.
+    calls = Calls(monkeypatch)
+    result = _stopped_build(tmp_path, monkeypatch, toolchain, readback, calls)
     assert calls.names == ["release_bitstream"]
     assert result.feedback_source == demo_build.NO_MMCM
     assert demo_build.LIMIT_STOPPED_CLOCK in result.limitations
@@ -199,3 +205,17 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     record = json.loads(demo_build.record_path(result.bitstream.parent).read_text())
     assert record.get("mmcm_readback") == readback
     assert ("mmcm_readback" in record) == (readback is not None)
+
+
+@pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
+def test_no_bitstream_is_left_when_the_record_cannot_be_written(
+    tmp_path: Path, monkeypatch, toolchain: str
+) -> None:
+    def full_disk(out_dir, record):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(demo_build, "write_record", full_disk)
+    with pytest.raises(OSError, match="No space left"):
+        _stopped_build(tmp_path, monkeypatch, toolchain, None, Calls(monkeypatch))
+    assert not list((tmp_path / "out").glob("*.bit"))
+    assert not demo_build.record_path(tmp_path / "out").exists()

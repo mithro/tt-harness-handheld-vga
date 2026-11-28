@@ -1919,7 +1919,13 @@ def build_compare(
         input_drivers=tuple(job.input_drivers),
         limitations=tuple(limitations),
     )
-    write_record(
-        out_dir, board, build_record(project, sources, board, toolchain, clocks, baud, result)
-    )
+    # A bitstream without its record would be rebuilt anyway; one with a record that says
+    # something else would be trusted. Neither is left: no record, no bitstream.
+    try:
+        write_record(
+            out_dir, board, build_record(project, sources, board, toolchain, clocks, baud, result)
+        )
+    except BaseException:
+        bitstream.unlink(missing_ok=True)
+        raise
     return result
