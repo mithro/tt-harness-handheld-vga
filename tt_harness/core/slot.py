@@ -284,6 +284,7 @@ class ProjectSlot(Module):
 
         # The delivered control word (project registers, all four fields from one word).
         release_s = ctl_x.dst[CTL_RELEASE]
+        self.release_s = release_s  # for `attach`: a held at-speed check waits for it
         ena_s = ctl_x.dst[CTL_ENA]
         gp_s = ctl_x.dst[CTL_GAMEPAD]
         ui_cap = ctl_x.dst[CTL_UI_IN:]
@@ -363,6 +364,7 @@ class ProjectSlot(Module):
             self.override_rst.eq(check.override_rst),
             self.override_ui_in.eq(check.override_ui_in),
             check.uo_out.eq(self.uo_out),
+            check.release.eq(self.release_s),
         ]
 
     def do_finalize(self) -> None:

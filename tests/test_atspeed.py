@@ -209,13 +209,16 @@ class _VerilatorTop(Module):
         )
         self.submodules.check = check = AtSpeedCheck()
         slot.attach(check)
-        p = {n: Signal(name=n) for n in ("rst_n", "ena", "gamepad_enable", "clock_enable", "start")}
+        names = ("rst_n", "ena", "gamepad_enable", "clock_enable", "start", "hold")
+        p = {n: Signal(name=n) for n in names}
         p["ui_in"] = Signal(8, name="ui_in")
         p["clocks"] = Signal(32, name="clocks")
         p["done"] = Signal(name="done")
         p["busy"] = Signal(name="busy")
         p["crc"] = Signal(32, name="crc")
         p["pin_rst_n"] = Signal(name="pin_rst_n")
+        p["pin_ena"] = Signal(name="pin_ena")
+        p["armed"] = Signal(name="armed")
         p["locked"] = Signal(name="locked")
         p["clock_running"] = Signal(name="clock_running")
         self.comb += [
@@ -226,6 +229,9 @@ class _VerilatorTop(Module):
             slot.ui_in.eq(p["ui_in"]),
             check.start.eq(p["start"]),
             check.clocks.eq(p["clocks"]),
+            check.hold.eq(p["hold"]),
+            p["pin_ena"].eq(slot.pin_ena),
+            p["armed"].eq(check.armed),
             p["done"].eq(check.done),
             p["busy"].eq(check.busy),
             p["crc"].eq(check.crc),
@@ -397,3 +403,87 @@ def test_reset_asserts_with_the_project_clock_stopped_in_verilator(design: _Sim)
     out = [ln.split() for ln in design.run(script)]
     pins = [int(o[3]) for o in out]
     assert pins == [1, 0, 0, 0, 0, 1], pins
+
+
+def _runs(line: str) -> list[tuple[str, int]]:
+    """`seen`'s answer as [(\"RE\", count), ...]."""
+    return [(r, int(n)) for r, n in (part.split(":") for part in line.split())]
+
+
+def held_script(design: _Sim, n: int, proj_wait_ps: int = 2_000_000) -> list[str]:
+    """The firmware's boot check: the design in reset since configuration (`rst_n` 0, `ena`
+    0, its clock running), a held start, `rst_n` written 1 once `armed`, the result."""
+    return [
+        f"run {proj_wait_ps}",
+        f"set clocks {n:x}",
+        "set hold 1",
+        "pulse_start",
+        "wait_armed 1000000",
+        "set rst_n 1",
+        f"wait_done {design.limit(n)}",
+        "seen",
+    ]
+
+
+@pytest.mark.toolchain
+@pytest.mark.xdist_group("work-sources")  # fetches into the shared work/sources cache
+@pytest.mark.parametrize("proj_off", [3_333, 11_111, 19_000, 27_777, 35_555])
+def test_a_held_check_owns_the_design_s_first_release(design: _Sim, proj_off: int) -> None:
+    """With `hold` the design sees no clock with `rst_n` 1 before window clock 0, and in the
+    window exactly the reference's sequence: `ena` 1 from clock 0, `rst_n` 0 at clocks
+    0..9 and 1 from clock 10 (`RESET_CLOCKS`), so the CRC is the reference's."""
+    n = 5_000
+    out = design.run(held_script(design, n), proj_off=proj_off)
+    armed = out[0].split()
+    assert armed[0] == "1", out
+    done, _, crc, _ = out[1].split()
+    assert (int(done), int(crc, 16)) == (1, design.expected(n))
+    runs = _runs(out[2])
+    # Window clock 0 is the first edge at which the design sees `ena` 1 (the override
+    # reaches the pins at A + 2, clock 0 is A + 3).
+    first_ena = next(i for i, (r, _) in enumerate(runs) if r[1] == "1")
+    before = runs[:first_ena]
+    assert before and all(r == "00" for r, _ in before), runs
+    assert sum(c for r, c in before if r[0] == "1") == 0  # no clock out of reset before
+    assert runs[first_ena] == ("01", RESET_CLOCKS), runs
+    assert runs[first_ena + 1][0] == "11" and runs[first_ena + 1][1] >= n - RESET_CLOCKS
+
+
+@pytest.mark.toolchain
+@pytest.mark.xdist_group("work-sources")  # fetches into the shared work/sources cache
+def test_a_held_check_refuses_a_design_already_released(design: _Sim) -> None:
+    script = [
+        "set rst_n 1",
+        "run 2000000",
+        "set clocks 3e8",
+        "set hold 1",
+        "pulse_start",
+        "wait_armed 1000000",
+        "show",
+    ]
+    out = design.run(script)
+    assert out[0].split()[0] == "0", "a held start armed on a design that had run"
+    busy, done = out[1].split()[:2]
+    assert (busy, done) == ("1", "0")  # it never begins: the firmware aborts it
+
+
+@pytest.mark.toolchain
+@pytest.mark.xdist_group("work-sources")  # fetches into the shared work/sources cache
+def test_an_unheld_check_after_a_release_lets_the_design_run_first(design: _Sim) -> None:
+    """The order `hold` replaces (fix round 1's firmware): `rst_n` written 1, then the check
+    started at once. The design sees clocks with `rst_n` 1 before window clock 0, which is
+    what the held-check test above counts and requires to be 0."""
+    n = 5_000
+    script = [
+        "run 2000000",
+        f"set clocks {n:x}",
+        "set rst_n 1",
+        "pulse_start",
+        f"wait_done {design.limit(n)}",
+        "seen",
+    ]
+    out = design.run(script)
+    assert out[0].split()[0] == "1"
+    runs = _runs(out[1])
+    first_ena = next(i for i, (r, _) in enumerate(runs) if r[1] == "1")
+    assert sum(c for r, c in runs[:first_ena] if r[0] == "1") > 0, runs

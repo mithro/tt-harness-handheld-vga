@@ -529,6 +529,13 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
                     pulse=True,
                     description="Abort the check; wins over a start in the same write.",
                 ),
+                CSRField(
+                    "hold",
+                    description=(
+                        "Sampled with `start`: the check holds the design in reset until"
+                        " `slot_rst_n` is released, then releases it inside the window."
+                    ),
+                ),
             ],
             description="At-speed check commands.",
         )
@@ -536,6 +543,13 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
             fields=[
                 CSRField("busy", description="A start was given and has not finished."),
                 CSRField("done", description="The most recent start finished: `crc` is valid."),
+                CSRField(
+                    "armed",
+                    description=(
+                        "The most recent start has begun; with `hold`, the check holds the"
+                        " design's reset and `slot_rst_n` may be released."
+                    ),
+                ),
             ],
             description="At-speed check state.",
         )
@@ -550,8 +564,10 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
             check.clocks.eq(self._clocks.storage),
             check.start.eq(self._control.fields.start),
             check.abort.eq(self._control.fields.abort),
+            check.hold.eq(self._control.fields.hold),
             self._status.fields.busy.eq(check.busy),
             self._status.fields.done.eq(check.done),
+            self._status.fields.armed.eq(check.armed),
             self._crc.status.eq(check.crc),
         ]
 

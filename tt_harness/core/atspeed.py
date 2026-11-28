@@ -19,7 +19,7 @@ pool design's reference uses. N = 0 gives the CRC of nothing (0).
 The only things that cross between the domains are two `MultiBitCrossing` handshakes
 (`cdc.py`: whole values, newest wins, the sender never waits):
 
-- command word, `sys` -> `project`: `{seq (16), run (1), n (32)}`. `seq` is a `reset_less` system
+- command word, `sys` -> `project`: `{seq (16), run (1), hold (1), n (32)}`. `seq` is a `reset_less` system
   register, incremented by every `start` (so it never returns to an old value on a system
   reset); `run` is 1 from a `start` until an `abort` or a system reset (it is NOT cleared when
   the result arrives); `n` is N.
@@ -28,7 +28,7 @@ The only things that cross between the domains are two `MultiBitCrossing` handsh
 
 Protocol::
 
-    start   seq += 1, run := 1, n := clocks, busy := 1, done := 0
+    start   seq += 1, run := 1, hold := hold, n := clocks, busy := 1, done := 0, armed := 0
     abort   run := 0, busy := 0, done := 0                     (next sys clock)
     sys reset                                                  run, busy, done := 0 (seq kept)
     report delivered with run, my_seq == seq and phase == fin: done := 1, busy := 0, crc := its crc
@@ -37,6 +37,8 @@ Protocol::
     project, acting only on the delivered command register `cmd`:
       IDLE   (override off, reset chain back to normal):
              cmd.run and cmd.seq != last_seq  ->  begin: my_seq = last_seq = cmd.seq, N = cmd.n
+             (with cmd.hold: ARM instead, and only while `release` is 0)
+      ARM    reset requested, override off; stale ->  unwind;   `release` 1 ->  begin
       RUN    cmd.seq != my_seq or not cmd.run ->  unwind;   N + 4 clocks counted ->  finish
       finish write crc and phase fin, unwind
       UNWIND override off, 3 clocks for the reset chain to be back, then IDLE
@@ -102,6 +104,29 @@ CRC is of a design held in reset. After a design that was already running, the r
 the reference only for designs whose reset initialises ALL their state; run straight after
 configuration it parallels the reference simulation (which is how the tests run it).
 
+A held start (`hold` 1, sampled with `start`): the check owns the design's first release.
+It is meant for a design that has been in reset since configuration (`rst_n` 0 at the slot):
+
+- IDLE takes a held command only while the slot's delivered release bit (`release`, the `d`
+  of FF1 before the override) is 0, and goes to ARM with the reset request `rstq` set at
+  that edge: FF1 samples 0 there (release 0) and at every later edge (`rstq` 1), so the
+  design stays in reset. A held command that arrives with `release` 1 (the design has been
+  released) begins nothing: `armed` never rises and `busy` stays 1 until an abort.
+- ARM reports phase `PHASE_ARMED`, which sets `armed` in `sys`. Software then writes the
+  slot's `rst_n` 1. The slot's own sequencing clears the asynchronous request first and then
+  delivers release 1; ARM sees it and begins the check at that edge (A) exactly as an unheld
+  start does. Its reset release at window clock 10 is the first edge at which the design sees
+  `rst_n` 1 since configuration.
+- In ARM the override is off: the design sees the slot's `ena` and `ui_in` (0 at boot), in
+  reset. From A on the sequence is the one below. Clock 0 is the first edge at which the
+  design sees `ena` 1, and `rst_n` is low at clocks 0..9.
+
+What this guarantees is "no clock with `rst_n` 1 before window clock 0", given that software
+did not release the slot before the held start (`ProjectSlot.released` says whether it ever
+did). It does not make the design's state at clock 0 the reference's. The design was clocked
+in reset, with `ena` 0, from when its clock was enabled. A register that reset does not set
+and that changes while in reset can still differ from the reference's power-up value.
+
 Using the at-speed check (firmware-facing; `docs/registers.md` will need this in the SoC task):
 
 - Start a check only while `clock_running` reads 1 (with the project clock stopped a start waits
@@ -147,9 +172,9 @@ MIN_CLOCKS_BEFORE_RELEASE = RESET_CLOCKS + 3  # edges after A before the sequenc
 UNWIND_CLOCKS = 3  # project clocks from the command being delivered to the pins being normal
 MIN_GAP_CLOCKS = 4
 SEQ_BITS = 16
-PHASE_IDLE, PHASE_ACTIVE, PHASE_FIN = 0, 1, 2
+PHASE_IDLE, PHASE_ACTIVE, PHASE_FIN, PHASE_ARMED = 0, 1, 2, 3
 
-S_IDLE, S_RUN, S_UNW = range(3)
+S_IDLE, S_RUN, S_UNW, S_ARM = range(4)
 
 
 class AtSpeedCheck(Module):
@@ -159,26 +184,30 @@ class AtSpeedCheck(Module):
         # sys side
         self.start = Signal()
         self.abort = Signal()
+        self.hold = Signal()  # sampled with `start`: the check owns the design's first release
         self.clocks = Signal(32)
         self.busy = Signal()
         self.done = Signal()
+        self.armed = Signal()
         self.crc = Signal(32)
         # project side
         self.uo_out = Signal(8)
+        self.release = Signal()  # the slot's delivered release bit (`ProjectSlot.release_s`)
         self.override = Signal()
         self.override_rst = Signal()
         self.override_ui_in = Signal(8)
 
         # ---- the two handshakes ----
-        self.cmd_x = cmd_x = MultiBitCrossing(SEQ_BITS + 1 + 32)
+        self.cmd_x = cmd_x = MultiBitCrossing(SEQ_BITS + 2 + 32)
         self.rep_x = rep_x = MultiBitCrossing(SEQ_BITS + 2 + 32, idomain="project", odomain="sys")
         self.submodules += [cmd_x, rep_x]
 
         # ---- sys ----
         seq = Signal(SEQ_BITS, reset_less=True)
         run = Signal()
+        hold = Signal(reset_less=True)
         n = Signal(32, reset_less=True)
-        self.comb += cmd_x.src.eq(Cat(seq, run, n))
+        self.comb += cmd_x.src.eq(Cat(seq, run, hold, n))
         rep_seq, rep_phase, rep_crc = (
             rep_x.dst[:SEQ_BITS],
             rep_x.dst[SEQ_BITS : SEQ_BITS + 2],
@@ -196,22 +225,31 @@ class AtSpeedCheck(Module):
                 self.busy.eq(0),
                 self.crc.eq(rep_crc),
             ),
-            If(self.abort, run.eq(0), self.busy.eq(0), self.done.eq(0)).Elif(
+            # `armed`: the most recent start has begun in `project` (a held start: it holds
+            # the design's reset and waits for the slot's release).
+            If(
+                rep_x.valid & run & (rep_seq == seq) & (rep_phase != PHASE_IDLE),
+                self.armed.eq(1),
+            ),
+            If(self.abort, run.eq(0), self.busy.eq(0), self.done.eq(0), self.armed.eq(0)).Elif(
                 self.start,
                 seq.eq(seq + 1),
                 run.eq(1),
+                hold.eq(self.hold),
                 n.eq(self.clocks),
                 self.busy.eq(1),
                 self.done.eq(0),
+                self.armed.eq(0),
             ),
         ]
 
         # ---- project ----
         sp = self.sync.project
-        cmd_seq, cmd_run, cmd_n = (
+        cmd_seq, cmd_run, cmd_hold, cmd_n = (
             cmd_x.dst[:SEQ_BITS],
             cmd_x.dst[SEQ_BITS],
-            cmd_x.dst[SEQ_BITS + 1 :],
+            cmd_x.dst[SEQ_BITS + 1],
+            cmd_x.dst[SEQ_BITS + 2 :],
         )
         state = Signal(2, reset_less=True)
         tmr = Signal(2, reset_less=True)
@@ -243,6 +281,19 @@ class AtSpeedCheck(Module):
         def unwind():
             return [state.eq(S_UNW), tmr.eq(2), ovr.eq(0), rstq.eq(0), fin_data.eq(0), win.eq(0)]
 
+        def begin():  # edge A
+            return [
+                state.eq(S_RUN),
+                left.eq(cmd_n),
+                cnt.eq(0),
+                win.eq(0),
+                fin_data.eq(0),
+                crc_acc.eq(0xFFFFFFFF),
+                ovr.eq(1),
+                rstq.eq(1),
+                phase.eq(PHASE_ACTIVE),
+            ]
+
         sp += [
             ovr_d.eq(ovr),
             samp.eq(self.uo_out),
@@ -252,18 +303,25 @@ class AtSpeedCheck(Module):
                 state == S_IDLE,
                 If(
                     cmd_run & (cmd_seq != last_seq),
-                    state.eq(S_RUN),
                     my_seq.eq(cmd_seq),
                     last_seq.eq(cmd_seq),
-                    left.eq(cmd_n),
-                    cnt.eq(0),
-                    win.eq(0),
-                    fin_data.eq(0),
-                    crc_acc.eq(0xFFFFFFFF),
-                    ovr.eq(1),
-                    rstq.eq(1),
-                    phase.eq(PHASE_ACTIVE),
+                    If(~cmd_hold, *begin()).Elif(
+                        # Held: only a design never released (the delivered release bit is 0,
+                        # so FF1 samples 0 at this edge and is held at 0 by `rstq` after
+                        # it). Otherwise nothing begins and `armed` never rises.
+                        ~self.release,
+                        state.eq(S_ARM),
+                        rstq.eq(1),
+                        phase.eq(PHASE_ARMED),
+                    ),
                 ),
+            )
+            .Elif(
+                state == S_ARM,
+                # The design is in reset (FF1's d is 0 by `rstq`); the override is off, so
+                # `ena` and `ui_in` are the slot's. The slot's release, once delivered, begins
+                # the check: its own release, at clock 10 of the window, is the design's first.
+                If(stale, *unwind(), phase.eq(PHASE_IDLE)).Elif(self.release, *begin()),
             )
             .Elif(
                 state == S_RUN,
@@ -278,7 +336,7 @@ class AtSpeedCheck(Module):
                     If(complete, crc_out.eq(~crc_acc), phase.eq(PHASE_FIN), *unwind()),
                 ),
             )
-            .Else(  # S_UNW, and the unused fourth state value (no reset in this domain)
+            .Else(  # S_UNW
                 If(tmr != 0, tmr.eq(tmr - 1)).Else(state.eq(S_IDLE)),
             ),
         ]
