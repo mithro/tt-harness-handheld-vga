@@ -10,6 +10,7 @@ own numbers. Two tests run a real 640 x 480 frame size. The Verilator test (mark
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import subprocess
 import zlib
@@ -24,6 +25,7 @@ from vga_model import VgaModel, encode
 from tt_harness import pool, reference, tools, verdict, verilate
 from tt_harness.compare import inputs
 from tt_harness.core import vga
+from tt_harness.host import readback
 from tt_harness.host.frame import Recording, write_vgacap
 
 REPO = Path(__file__).resolve().parent.parent
@@ -1055,7 +1057,7 @@ class _Top(Module):
     inputs the harness sets (it classifies the measurement first, as software would).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, width: int = FB_WIDTH, height: int = FB_HEIGHT) -> None:
         self.clock_domains.cd_sys = ClockDomain()
         self.uo_out = Signal(8)
         self.divider = Signal(3)
@@ -1073,12 +1075,12 @@ class _Top(Module):
         self.locked = Signal()
         self.no_signal = Signal()
         self.we = Signal()
-        self.addr = Signal(max=FB_WIDTH * FB_HEIGHT)
+        self.addr = Signal(max=width * height)
         self.data = Signal(6)
         self.frame_done = Signal()
 
         timing = vga.VgaTiming()
-        capture = vga.VgaCapture(FB_WIDTH, FB_HEIGHT)
+        capture = vga.VgaCapture(width, height)
         self.submodules += timing, capture
         self.comb += [
             timing.uo_out.eq(self.uo_out),
@@ -1110,10 +1112,15 @@ class _Top(Module):
 @pytest.fixture(scope="module")
 def vga_bench(tmp_path_factory) -> Path:
     """The Verilated VgaTiming + VgaCapture (640 x 480 buffer) with the replay harness."""
+    return _build_bench(tmp_path_factory, FB_WIDTH, FB_HEIGHT)
+
+
+def _build_bench(tmp_path_factory, width: int, height: int) -> Path:
+    """The Verilated VgaTiming + VgaCapture with a `width` x `height` buffer."""
     if tools.find("verilator") is None:
         pytest.skip("verilator not installed")
-    work = tmp_path_factory.mktemp("vga-bench")
-    top = _Top()
+    work = tmp_path_factory.mktemp(f"vga-bench-{width}x{height}")
+    top = _Top(width, height)
     ios = {
         top.cd_sys.clk,
         top.uo_out,
@@ -1157,12 +1164,19 @@ def vga_bench(tmp_path_factory) -> Path:
     return obj / "Vtop"
 
 
-def run_bench(bench: Path, dump: Path, clocks: int, settings=None, snapshots: Path | None = None):
+def run_bench(
+    bench: Path,
+    dump: Path,
+    clocks: int,
+    settings=None,
+    snapshots: Path | None = None,
+    size: tuple[int, int] = (FB_WIDTH, FB_HEIGHT),
+):
     """Replay `clocks` bytes of `dump`; return the printed numbers as a dict of ints."""
     cmd = [str(bench), "--dump", str(dump), "--clocks", str(clocks)]
     if settings is not None:
         cmd += ["--settings", *map(str, settings)]
-    cmd += ["--size", str(FB_WIDTH), str(FB_HEIGHT)]  # also makes the harness check addresses
+    cmd += ["--size", str(size[0]), str(size[1])]  # also makes the harness check addresses
     if snapshots is not None:
         cmd += ["--out", str(snapshots)]
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
@@ -1171,10 +1185,12 @@ def run_bench(bench: Path, dump: Path, clocks: int, settings=None, snapshots: Pa
     return {k: int(v) for k, v in (item.split("=") for item in done.stdout.split())}
 
 
-def read_snapshots(path: Path) -> list[tuple[int, bytes]]:
+def read_snapshots(
+    path: Path, shape: tuple[int, int] = (FB_WIDTH, FB_HEIGHT)
+) -> list[tuple[int, bytes]]:
     """The (clock, pixels) of every frame_done in a snapshot file."""
     data = path.read_bytes()
-    size = FB_WIDTH * FB_HEIGHT
+    size = shape[0] * shape[1]
     out, pos = [], 0
     while pos < len(data):
         out.append((int.from_bytes(data[pos : pos + 8], "little"), data[pos + 8 : pos + 8 + size]))
@@ -1434,6 +1450,47 @@ def test_pool_design_frame_matches_reference(vga_bench, tmp_path) -> None:
         assert (width, height) == (640, 480)
         hits = [i for i, f in enumerate(cut) if rgb_of(f["pixels"]) == rgb]
         assert len(hits) == 1, f"the reference's frame 2 matches frames {hits}"
+
+
+# The capture at steps against the host's decimation -----------------------------------------
+
+
+@pytest.mark.toolchain
+@pytest.mark.xdist_group("work-sources")  # fetches into the shared work/sources cache
+@pytest.mark.parametrize(("step", "size"), [(2, (320, 240)), (3, (213, 160))])
+def test_capture_with_steps_stores_the_host_decimation(
+    tmp_path_factory, tmp_path, step: int, size: tuple[int, int]
+) -> None:
+    """The Migen `VgaCapture` (Verilated, with `VgaTiming`) replaying the pool reference at
+    `h_step = v_step = step` stores, for every whole frame, exactly what
+    `tt_harness.host.readback` computes from the same dump: `decimate(reference_frames(...)[k],
+    step, step, width, height)`. Step 2 is what the firmware uses for 640x480 in the 320 x 240
+    buffer; step 3 into 213 x 160 (213 * 3 = 639 columns, 160 * 3 = 480 rows) is the other."""
+    bench = _build_bench(tmp_path_factory, *size)
+    clocks = 4_300_000  # ten frames of 420,000 clocks
+    samples, origin = pool_dump(clocks)
+    dump = tmp_path / "uo_out.bin"
+    dump.write_bytes(samples)
+    snaps = tmp_path / "snaps.bin"
+    seen = run_bench(bench, dump, clocks, (1, 144, 35, step, step), snaps, size)
+    captured = read_snapshots(snaps, size)
+    assert seen["frames_done"] == len(captured) >= 5
+
+    cap = readback.reference_capture(samples, 25_175_000, 320, 240)
+    assert cap is not None and (cap.h_offset, cap.v_offset, cap.divider) == (144, 35, 1)
+    cap = dataclasses.replace(cap, h_step=step, v_step=step)
+    frames = [
+        readback.decimate(f, step, step, *size).pixels
+        for f in readback.reference_frames(samples, cap)
+    ]
+    assert len(set(frames)) == len(frames), "the logo moves: every frame differs"
+    matched = []
+    for clock, pixels in captured[2:]:  # the first two are from before the polarity was known
+        hits = [k for k, f in enumerate(frames) if f == pixels]
+        assert len(hits) == 1, f"the snapshot at clock {clock} is no decimated frame ({origin})"
+        matched.append(hits[0])
+    assert matched == list(range(matched[0], matched[0] + len(matched)))
+    assert len(matched) >= 3
 
 
 # Writes stay inside the buffer ---------------------------------------------------------------

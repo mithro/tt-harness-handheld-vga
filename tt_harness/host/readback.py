@@ -29,8 +29,10 @@ size with the capture's own rules (`tt_harness.core.vga.VgaCapture`: pixel x of 
 the `v_offset + y`-th hsync leading edge at or after the vsync leading edge). `decimate` then
 makes the framebuffer-size picture: NEAREST, the first pixel of each `h_step` x `v_step`
 group, `small[y][x] = full[y * v_step][x * h_step]`, cropped to the top left; that is what
-the capture stores at those steps (`test_decimation_matches_the_capture_with_steps`). No box
-filter: the hardware does not average.
+the capture stores at those steps: `tests/test_vga.py`,
+`test_capture_with_steps_stores_the_host_decimation`, replays the pool reference through the
+Verilated `VgaCapture` at steps 2 and 3 and compares its stored buffers with `decimate`. No
+box filter: the hardware does not average.
 
 `framebuffer_match` compares the read-back with the decimation of every reference frame, over
 the pixels the capture writes (`covered`), and keeps the best: the fewest differing pixels,
@@ -52,13 +54,13 @@ from itertools import pairwise
 from pathlib import Path
 
 from tt_harness.core import vga
+from tt_harness.soc import limits
 from tt_harness.verdict import Verdict
 
 MAGIC = b"TTFB"
 VERSION = 1
 HEADER = struct.Struct("<4sBHHI")  # magic, version, width, height, length
 TRAILER = struct.Struct("<I")  # CRC-32
-MAX_STEP = 3  # VGA_MAX_STEP of firmware/vga_mode.h: the capture's h_step and v_step are 2 bits
 CHANNEL = (0, 85, 170, 255)  # a 2-bit channel in 8 bits, for the PNG
 
 
@@ -238,8 +240,9 @@ def measure(samples: bytes) -> Timing | None:
 
 
 def _step(size: int, fb: int) -> int:
-    """`step_for` of firmware/vga_mode.c: the smallest step that fits `size` in `fb`, 1 to 3."""
-    return min(max(-(-size // fb), 1), MAX_STEP)
+    """`step_for` of firmware/vga_mode.c: the smallest step that fits `size` in `fb`, 1 to
+    `VGA_MAX_STEP`."""
+    return min(max(-(-size // fb), 1), limits.VGA_MAX_STEP)
 
 
 def reference_capture(

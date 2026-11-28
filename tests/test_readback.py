@@ -191,9 +191,10 @@ def test_decimation_crops_to_the_top_left_and_leaves_the_rest_black() -> None:
     assert small.pixels[200 * 320] == 0
 
 
-def test_decimation_matches_the_capture_with_steps() -> None:
-    # The same dump cut at step 2 directly (what VgaCapture stores) and decimated from the
-    # full-size cut give the same picture.
+def test_decimation_of_a_synthetic_dump_keeps_every_second_pixel_and_row() -> None:
+    # Pixel (x, y) of the decimated frame is the design's (2x, 2y + 1) (its row 0 is line 1).
+    # The hardware capture itself is compared with `decimate` in tests/test_vga.py,
+    # `test_capture_with_steps_stores_the_host_decimation`.
     dump = _dump(3)
     cap = readback.reference_capture(dump, CLOCK_HZ, *FB)
     full = readback.reference_frames(dump, cap)[0]
