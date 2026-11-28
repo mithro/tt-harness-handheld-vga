@@ -76,10 +76,10 @@ builds use it the same way. At boot it
 | `rom` | 64 KiB | `demo.json` |
 | `rom` | 64 KiB | the `str.isprintable` table (`py_printable.h`) |
 | `rom` | 64 KiB | the initial values of data |
-| `main_ram` | 64 KiB | data |
-| `main_ram` | 64 KiB | the parsed demo |
-| `main_ram` | 64 KiB | the parser's JSON tokens |
-| `main_ram` | 64 KiB | the console ring |
+| `main_ram` | 32 KiB | data |
+| `main_ram` | 32 KiB | the parsed demo |
+| `main_ram` | 32 KiB | the parser's JSON tokens |
+| `main_ram` | 32 KiB | the console ring |
 | `sram` | 8 KiB | the stack |
 
 ### Console
@@ -124,6 +124,14 @@ The rest of the line is one message, whole, with `\` and control characters esca
 | carriage return | `\r` |
 | other below 0x20 | `\xNN` |
 | 0x7f | `\x7f` |
+
+#### `error source=console`
+
+`error source=console msg=the line above was cut`: the line before it did not fit the
+fixed-size buffer it was built in and was cut short
+([`hal_litex.c`](../firmware/hal_litex.c), `console_text`). The bounds in
+[`firmware.py`](../tt_harness/soc/firmware.py) on the project name and the framebuffer probes
+keep every line within the buffer, so this line means a firmware bug.
 
 #### `error display`
 

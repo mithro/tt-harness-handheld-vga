@@ -1,0 +1,75 @@
+tt-harness clock: domain sys net 'VexRiscv.clk' 50.0 MHz (buffer sys_bufg type BUFG driven by FDRE)
+tt-harness clock: domain osc net 'osc_clk' 100.0 MHz (buffer osc_bufg type BUFG driven by IBUF)
+tt-harness clock: domain project net 'project_clk' 25.174825174825173 MHz (buffer BUFGCE type BUFGCE driven by MMCME2_ADV)
+tt-harness clock: domain project net 'project_free_clk' 25.174825174825173 MHz (buffer BUFG type BUFG driven by MMCME2_ADV)
+Info: Device utilisation:
+Info: 	          SLICE_LUTX:  9312/65200    14%
+Info: 	           SLICE_FFX:  3685/65200     5%
+Info: 	              CARRY4:   425/ 8150     5%
+Info: 	          PSEUDO_GND:     1/18055     0%
+Info: 	          PSEUDO_VCC:     1/18055     0%
+Info: 	               HARD0:     0/ 1980     0%
+Info: 	            RAMB18E1:    37/  150    24%
+Info: 	            FIFO18E1:     0/   75     0%
+Info: 	        RAMBFIFO36E1:     0/   75     0%
+Info: 	            RAMB36E1:    34/   75    45%
+Info: 	             DSP48E1:     0/  120     0%
+Info: 	                 PAD:     3/  512     0%
+Info: 	       IOB33M_OUTBUF:     0/  120     0%
+Info: 	       IOB33S_OUTBUF:     0/  120     0%
+Info: 	        IOB33_OUTBUF:     1/  250     0%
+Info: 	     IOB33M_INBUF_EN:     0/  120     0%
+Info: 	     IOB33S_INBUF_EN:     0/  120     0%
+Info: 	      IOB33_INBUF_EN:     2/  250     0%
+Info: 	IOB33M_TERM_OVERRIDE:     0/  120     0%
+Info: 	IOB33S_TERM_OVERRIDE:     0/  120     0%
+Info: 	 IOB33_TERM_OVERRIDE:     0/  250     0%
+Info: 	       PULL_OR_KEEP1:     0/  490     0%
+Info: 	            IDELAYE2:     0/  250     0%
+Info: 	        OLOGICE3_TFF:     0/  250     0%
+Info: 	      OLOGICE3_OUTFF:     0/  250     0%
+Info: 	       OLOGICE3_MISR:     0/  250     0%
+Info: 	           OSERDESE2:     0/  250     0%
+Info: 	        ILOGICE3_IFF:     0/  250     0%
+Info: 	ILOGICE3_ZHOLD_DELAY:     0/  250     0%
+Info: 	           ISERDESE2:     0/  250     0%
+Info: 	               BUFIO:     0/   20     0%
+Info: 	          IDELAYCTRL:     0/    5     0%
+Info: 	            BUFGCTRL:     4/   32    12%
+Info: 	               BSCAN:     0/    4     0%
+Info: 	                BUFG:     0/   32     0%
+Info: 	              BUFHCE:     0/   72     0%
+Info: 	            DCIRESET:     0/    1     0%
+Info: 	            DNA_PORT:     0/    1     0%
+Info: 	           EFUSE_USR:     0/    1     0%
+Info: 	           FRAME_ECC:     0/    1     0%
+Info: 	       GTPE2_CHANNEL:     0/    4     0%
+Info: 	        GTPE2_COMMON:     0/    1     0%
+Info: 	         IBUFDS_GTE2:     0/    2     0%
+Info: 	                ICAP:     0/    2     0%
+Info: 	            INVERTER:     0/  120     0%
+Info: 	          MMCME2_ADV:     1/    5    20%
+Info: 	        OLOGICE2_TFF:     0/  250     0%
+Info: 	      OLOGICE2_OUTFF:     0/  250     0%
+Info: 	           PLLE2_ADV:     0/    5     0%
+Info: 	           SELMUX2_1:    39/25450     0%
+Info: 	             STARTUP:     0/    1     0%
+Info: 	          USR_ACCESS:     0/    1     0%
+Info: 	              BUFFER:     0/   22     0%
+Info: 	        ILOGICE2_IFF:     0/  250     0%
+Info: 	       OLOGICE2_MISR:     0/  250     0%
+Info: Max frequency for clock     'VexRiscv.clk': 62.22 MHz (PASS at 50.00 MHz)
+Info: Max frequency for clock      'project_clk': 62.90 MHz (PASS at 25.17 MHz)
+Info: Max frequency for clock 'project_free_clk': 5000.00 MHz (PASS at 25.17 MHz)
+Info: Max frequency for clock          'osc_clk': 2840.91 MHz (PASS at 100.00 MHz)
+Info: Max delay posedge VexRiscv.clk -> posedge project_clk     : 1.96 ns
+Info: Max delay posedge VexRiscv.clk -> posedge project_free_clk: 0.50 ns
+Info: Max delay posedge project_clk  -> posedge VexRiscv.clk    : 1.05 ns
+Info: Routing complete.
+Info: Max frequency for clock     'VexRiscv.clk': 70.30 MHz (PASS at 50.00 MHz)
+Info: Max frequency for clock      'project_clk': 71.29 MHz (PASS at 25.17 MHz)
+Info: Max frequency for clock 'project_free_clk': 1364.26 MHz (PASS at 25.17 MHz)
+Info: Max frequency for clock          'osc_clk': 1218.03 MHz (PASS at 100.00 MHz)
+Info: Max delay posedge VexRiscv.clk -> posedge project_clk     : 1.93 ns
+Info: Max delay posedge VexRiscv.clk -> posedge project_free_clk: 0.86 ns
+Info: Max delay posedge project_clk  -> posedge VexRiscv.clk    : 1.13 ns

@@ -1,0 +1,48 @@
+# Vivado's read-back of IS_C_INVERTED and the input gate's report, per routed demo
+# build (scripts/vivado_inversion_dump.py).
+# running
+dump: net slot_pin_ui_in[0] cell slot_pin_ui_in_reg[0] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[1] cell slot_pin_ui_in_reg[1] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[2] cell slot_pin_ui_in_reg[2] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[3] cell slot_pin_ui_in_reg[3] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[4] cell slot_pin_ui_in_reg[4] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[5] cell slot_pin_ui_in_reg[5] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[6] cell slot_pin_ui_in_reg[6] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[7] cell slot_pin_ui_in_reg[7] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ena cell slot_pin_ena_reg ref FDSE IS_C_INVERTED {} listed 1
+dump: net slot_pin_rst_n cell FDCE_1 ref FDCE IS_C_INVERTED {1'b0} listed 1
+tt-harness project input: ui_in net slot_pin_ui_in[0] driver FDRE cell slot_pin_ui_in_reg[0] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[1] driver FDRE cell slot_pin_ui_in_reg[1] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[2] driver FDRE cell slot_pin_ui_in_reg[2] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[3] driver FDRE cell slot_pin_ui_in_reg[3] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[4] driver FDRE cell slot_pin_ui_in_reg[4] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[5] driver FDRE cell slot_pin_ui_in_reg[5] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[6] driver FDRE cell slot_pin_ui_in_reg[6] clock project_clk inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[7] driver FDRE cell slot_pin_ui_in_reg[7] clock project_clk inverted unset clear none
+tt-harness project input: uio_in net slot_pin_uio_in driver missing
+tt-harness project input: ena net slot_pin_ena driver FDSE cell slot_pin_ena_reg clock project_clk inverted unset clear none
+tt-harness project input: rst_n net slot_pin_rst_n driver FDCE cell FDCE_1 clock project_clk inverted 1'b0 clear FDRE
+tt-harness project inputs: end
+# stopped
+dump: net slot_pin_ui_in[0] cell slot_pin_ui_in_reg[0] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[1] cell slot_pin_ui_in_reg[1] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[2] cell slot_pin_ui_in_reg[2] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[3] cell slot_pin_ui_in_reg[3] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[4] cell slot_pin_ui_in_reg[4] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[5] cell slot_pin_ui_in_reg[5] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[6] cell slot_pin_ui_in_reg[6] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ui_in[7] cell slot_pin_ui_in_reg[7] ref FDRE IS_C_INVERTED {} listed 1
+dump: net slot_pin_ena cell slot_pin_ena_reg ref FDSE IS_C_INVERTED {} listed 1
+dump: net slot_pin_rst_n cell FDCE_1 ref FDCE IS_C_INVERTED {1'b0} listed 1
+tt-harness project input: ui_in net slot_pin_ui_in[0] driver FDRE cell slot_pin_ui_in_reg[0] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[1] driver FDRE cell slot_pin_ui_in_reg[1] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[2] driver FDRE cell slot_pin_ui_in_reg[2] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[3] driver FDRE cell slot_pin_ui_in_reg[3] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[4] driver FDRE cell slot_pin_ui_in_reg[4] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[5] driver FDRE cell slot_pin_ui_in_reg[5] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[6] driver FDRE cell slot_pin_ui_in_reg[6] clock <const0> inverted unset clear none
+tt-harness project input: ui_in net slot_pin_ui_in[7] driver FDRE cell slot_pin_ui_in_reg[7] clock <const0> inverted unset clear none
+tt-harness project input: uio_in net slot_pin_uio_in driver missing
+tt-harness project input: ena net slot_pin_ena driver FDSE cell slot_pin_ena_reg clock <const0> inverted unset clear none
+tt-harness project input: rst_n net slot_pin_rst_n driver FDCE cell FDCE_1 clock <const0> inverted 1'b0 clear FDRE
+tt-harness project inputs: end

@@ -1,0 +1,1442 @@
+{
+ "comment": "Yosys netlist of crossing_fixture (scripts/demo_build_fixtures.py, bad=False)",
+ "modules": {
+  "crossing_fixture": {
+   "cells": {
+    "$abc$20560$lut$aiger$o17": {
+     "attributes": {},
+     "connections": {
+      "I0": [
+       11
+      ],
+      "I1": [
+       12
+      ],
+      "O": [
+       13
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I0": "input",
+      "I1": "input",
+      "O": "output"
+     },
+     "type": "LUT2"
+    },
+    "$abc$20560$lut$aiger$o28": {
+     "attributes": {},
+     "connections": {
+      "I0": [
+       14
+      ],
+      "I1": [
+       15
+      ],
+      "I2": [
+       16
+      ],
+      "I3": [
+       17
+      ],
+      "I4": [
+       18
+      ],
+      "I5": [
+       19
+      ],
+      "O": [
+       20
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I0": "input",
+      "I1": "input",
+      "I2": "input",
+      "I3": "input",
+      "I4": "input",
+      "I5": "input",
+      "O": "output"
+     },
+     "type": "LUT6"
+    },
+    "$abc$20560$lut$aiger20559$60": {
+     "attributes": {},
+     "connections": {
+      "I0": [
+       21
+      ],
+      "I1": [
+       22
+      ],
+      "I2": [
+       23
+      ],
+      "I3": [
+       24
+      ],
+      "O": [
+       19
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I0": "input",
+      "I1": "input",
+      "I2": "input",
+      "I3": "input",
+      "O": "output"
+     },
+     "type": "LUT4"
+    },
+    "$abc$20560$lut$aiger20559$63": {
+     "attributes": {},
+     "connections": {
+      "I0": [
+       25
+      ],
+      "I1": [
+       26
+      ],
+      "O": [
+       18
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I0": "input",
+      "I1": "input",
+      "O": "output"
+     },
+     "type": "LUT2"
+    },
+    "$abc$20560$lut$not$aiger20559$25": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       25
+      ],
+      "O": [
+       27
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "INV"
+    },
+    "$abc$20560$lut$not$aiger20559$26": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       28
+      ],
+      "O": [
+       29
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "INV"
+    },
+    "$abc$20560$lut$not$aiger20559$42": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       30
+      ],
+      "O": [
+       31
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "INV"
+    },
+    "$auto$alumacc.cc:578:replace_alu$1141.genblk1.slice[0].genblk1.carry4": {
+     "attributes": {},
+     "connections": {
+      "CI": [
+       "0"
+      ],
+      "CO": [
+       32,
+       33,
+       34,
+       35
+      ],
+      "CYINIT": [
+       "0"
+      ],
+      "DI": [
+       "1",
+       "0",
+       "0",
+       "0"
+      ],
+      "O": [
+       36,
+       37,
+       38,
+       39
+      ],
+      "S": [
+       29,
+       40,
+       41,
+       42
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "CI": "input",
+      "CO": "output",
+      "CYINIT": "input",
+      "DI": "input",
+      "O": "output",
+      "S": "input"
+     },
+     "type": "CARRY4"
+    },
+    "$auto$ff.cc:337:slice$1148": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       20
+      ],
+      "D": [
+       23
+      ],
+      "Q": [
+       21
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1149": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       20
+      ],
+      "D": [
+       15
+      ],
+      "Q": [
+       14
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1150": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       20
+      ],
+      "D": [
+       22
+      ],
+      "Q": [
+       24
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1151": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       20
+      ],
+      "D": [
+       16
+      ],
+      "Q": [
+       17
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1152": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       20
+      ],
+      "D": [
+       27
+      ],
+      "Q": [
+       25
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1153": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       13
+      ],
+      "D": [
+       21
+      ],
+      "Q": [
+       28
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1154": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       13
+      ],
+      "D": [
+       14
+      ],
+      "Q": [
+       40
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1155": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       13
+      ],
+      "D": [
+       24
+      ],
+      "Q": [
+       41
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1156": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       13
+      ],
+      "D": [
+       17
+      ],
+      "Q": [
+       42
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1180": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       45
+      ],
+      "Q": [
+       23
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1181": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       46
+      ],
+      "Q": [
+       15
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1182": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       47
+      ],
+      "Q": [
+       22
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1183": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       48
+      ],
+      "Q": [
+       16
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1184": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       11
+      ],
+      "Q": [
+       49
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1185": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       43
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       49
+      ],
+      "Q": [
+       26
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1186": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       29
+      ],
+      "Q": [
+       50
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1187": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       37
+      ],
+      "Q": [
+       51
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1188": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       38
+      ],
+      "Q": [
+       52
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1189": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       39
+      ],
+      "Q": [
+       53
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1190": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       12
+      ],
+      "Q": [
+       11
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1191": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       25
+      ],
+      "Q": [
+       54
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1192": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       44
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       54
+      ],
+      "Q": [
+       12
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$auto$ff.cc:337:slice$1193": {
+     "attributes": {},
+     "connections": {
+      "C": [
+       55
+      ],
+      "CE": [
+       "1"
+      ],
+      "D": [
+       31
+      ],
+      "Q": [
+       30
+      ],
+      "R": [
+       "0"
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "C": "input",
+      "CE": "input",
+      "D": "input",
+      "Q": "output",
+      "R": "input"
+     },
+     "type": "FDRE"
+    },
+    "$iopadmap$crossing_fixture.clk100": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       2
+      ],
+      "O": [
+       56
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "IBUF"
+    },
+    "$iopadmap$crossing_fixture.d": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       3
+      ],
+      "O": [
+       45
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "IBUF"
+    },
+    "$iopadmap$crossing_fixture.d_1": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       4
+      ],
+      "O": [
+       46
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "IBUF"
+    },
+    "$iopadmap$crossing_fixture.d_2": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       5
+      ],
+      "O": [
+       47
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "IBUF"
+    },
+    "$iopadmap$crossing_fixture.d_3": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       6
+      ],
+      "O": [
+       48
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "IBUF"
+    },
+    "$iopadmap$crossing_fixture.q": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       50
+      ],
+      "O": [
+       7
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "OBUF"
+    },
+    "$iopadmap$crossing_fixture.q_1": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       51
+      ],
+      "O": [
+       8
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "OBUF"
+    },
+    "$iopadmap$crossing_fixture.q_2": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       52
+      ],
+      "O": [
+       9
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "OBUF"
+    },
+    "$iopadmap$crossing_fixture.q_3": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       53
+      ],
+      "O": [
+       10
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "OBUF"
+    },
+    "BUFG": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       56
+      ],
+      "O": [
+       55
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "BUFG"
+    },
+    "BUFGCE": {
+     "attributes": {},
+     "connections": {
+      "CE": [
+       "1"
+      ],
+      "I": [
+       57
+      ],
+      "O": [
+       44
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "CE": "input",
+      "I": "input",
+      "O": "output"
+     },
+     "type": "BUFGCE"
+    },
+    "BUFG_1": {
+     "attributes": {},
+     "connections": {
+      "I": [
+       30
+      ],
+      "O": [
+       43
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "I": "input",
+      "O": "output"
+     },
+     "type": "BUFG"
+    },
+    "MMCME2_ADV": {
+     "attributes": {},
+     "connections": {
+      "CLKFBIN": [
+       58
+      ],
+      "CLKFBOUT": [
+       58
+      ],
+      "CLKIN1": [
+       55
+      ],
+      "CLKOUT0": [
+       57
+      ]
+     },
+     "parameters": {},
+     "port_directions": {
+      "CLKFBIN": "input",
+      "CLKFBOUT": "output",
+      "CLKIN1": "input",
+      "CLKOUT0": "output"
+     },
+     "type": "MMCME2_ADV"
+    }
+   },
+   "netnames": {
+    "$abc$20560$aiger$i43": {
+     "attributes": {},
+     "bits": [
+      36
+     ]
+    },
+    "$abc$20560$aiger$i47": {
+     "attributes": {},
+     "bits": [
+      32
+     ]
+    },
+    "$abc$20560$aiger$i48": {
+     "attributes": {},
+     "bits": [
+      33
+     ]
+    },
+    "$abc$20560$aiger$i49": {
+     "attributes": {},
+     "bits": [
+      34
+     ]
+    },
+    "$abc$20560$aiger$i50": {
+     "attributes": {},
+     "bits": [
+      35
+     ]
+    },
+    "$abc$20560$aiger$o14": {
+     "attributes": {},
+     "bits": [
+      56
+     ]
+    },
+    "$abc$20560$aiger$o17": {
+     "attributes": {},
+     "bits": [
+      13
+     ]
+    },
+    "$abc$20560$aiger$o23": {
+     "attributes": {},
+     "bits": [
+      38
+     ]
+    },
+    "$abc$20560$aiger$o28": {
+     "attributes": {},
+     "bits": [
+      20
+     ]
+    },
+    "$abc$20560$aiger$o38": {
+     "attributes": {},
+     "bits": [
+      48
+     ]
+    },
+    "$abc$20560$aiger$o42": {
+     "attributes": {},
+     "bits": [
+      45
+     ]
+    },
+    "$abc$20560$aiger$o44": {
+     "attributes": {},
+     "bits": [
+      46
+     ]
+    },
+    "$abc$20560$aiger$o46": {
+     "attributes": {},
+     "bits": [
+      47
+     ]
+    },
+    "$abc$20560$aiger$o49": {
+     "attributes": {},
+     "bits": [
+      27
+     ]
+    },
+    "$abc$20560$aiger$o57": {
+     "attributes": {},
+     "bits": [
+      37
+     ]
+    },
+    "$abc$20560$aiger$o59": {
+     "attributes": {},
+     "bits": [
+      29
+     ]
+    },
+    "$abc$20560$aiger$o64": {
+     "attributes": {},
+     "bits": [
+      39
+     ]
+    },
+    "$abc$20560$aiger$o68": {
+     "attributes": {},
+     "bits": [
+      53
+     ]
+    },
+    "$abc$20560$aiger$o74": {
+     "attributes": {},
+     "bits": [
+      50
+     ]
+    },
+    "$abc$20560$aiger$o75": {
+     "attributes": {},
+     "bits": [
+      51
+     ]
+    },
+    "$abc$20560$aiger$o76": {
+     "attributes": {},
+     "bits": [
+      52
+     ]
+    },
+    "$abc$20560$aiger$o78": {
+     "attributes": {},
+     "bits": [
+      31
+     ]
+    },
+    "$techmap20564$abc$20560$lut$aiger$o28.A": {
+     "attributes": {},
+     "bits": [
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+     ]
+    },
+    "clk100": {
+     "attributes": {},
+     "bits": [
+      2
+     ]
+    },
+    "d": {
+     "attributes": {},
+     "bits": [
+      3,
+      4,
+      5,
+      6
+     ]
+    },
+    "fixture0": {
+     "attributes": {},
+     "bits": [
+      57
+     ]
+    },
+    "fixture1": {
+     "attributes": {},
+     "bits": [
+      58
+     ]
+    },
+    "fixture_ack_o": {
+     "attributes": {
+      "tt_cdc": "source"
+     },
+     "bits": [
+      11
+     ]
+    },
+    "fixture_ack_s": {
+     "attributes": {},
+     "bits": [
+      26
+     ]
+    },
+    "fixture_alias": {
+     "attributes": {},
+     "bits": [
+      28,
+      40,
+      41,
+      42
+     ]
+    },
+    "fixture_dst": {
+     "attributes": {
+      "tt_cdc": "sync"
+     },
+     "bits": [
+      28,
+      40,
+      41,
+      42
+     ]
+    },
+    "fixture_hold": {
+     "attributes": {
+      "tt_cdc": "source"
+     },
+     "bits": [
+      21,
+      14,
+      24,
+      17
+     ]
+    },
+    "fixture_req": {
+     "attributes": {
+      "tt_cdc": "source"
+     },
+     "bits": [
+      25
+     ]
+    },
+    "fixture_req_s": {
+     "attributes": {},
+     "bits": [
+      12
+     ]
+    },
+    "fixture_src": {
+     "attributes": {},
+     "bits": [
+      23,
+      15,
+      22,
+      16
+     ]
+    },
+    "osc_clk": {
+     "attributes": {},
+     "bits": [
+      55
+     ]
+    },
+    "project_clk": {
+     "attributes": {},
+     "bits": [
+      44
+     ]
+    },
+    "q": {
+     "attributes": {},
+     "bits": [
+      7,
+      8,
+      9,
+      10
+     ]
+    },
+    "sys_clk": {
+     "attributes": {},
+     "bits": [
+      43
+     ]
+    },
+    "sys_clk_div": {
+     "attributes": {
+      "tt_clock": "sys"
+     },
+     "bits": [
+      30
+     ]
+    },
+    "xilinxmultiregimpl00": {
+     "attributes": {
+      "tt_cdc": "sync"
+     },
+     "bits": [
+      54
+     ]
+    },
+    "xilinxmultiregimpl01": {
+     "attributes": {},
+     "bits": [
+      12
+     ]
+    },
+    "xilinxmultiregimpl10": {
+     "attributes": {
+      "tt_cdc": "sync"
+     },
+     "bits": [
+      49
+     ]
+    },
+    "xilinxmultiregimpl11": {
+     "attributes": {},
+     "bits": [
+      26
+     ]
+    }
+   },
+   "ports": {
+    "clk100": {
+     "bits": [
+      2
+     ],
+     "direction": "input"
+    },
+    "d": {
+     "bits": [
+      3,
+      4,
+      5,
+      6
+     ],
+     "direction": "input"
+    },
+    "q": {
+     "bits": [
+      7,
+      8,
+      9,
+      10
+     ],
+     "direction": "output"
+    }
+   }
+  }
+ }
+}

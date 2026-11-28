@@ -98,11 +98,18 @@ REPORT_NAME = "project-inputs.rpt"
 _LINE = "tt-harness project input: "
 _END = "tt-harness project inputs: end"
 
-_CONNECTION = re.compile(r"\.(\w+)\(\s*([^()\s]*)\s*\)")
+# A flip-flop's IS_C_INVERTED in the report, as Vivado reads it back: a value it leaves empty
+# (`UNSET`, on a flip-flop it inferred) is the primitive's default, 0, as `_inverted` reads an
+# absent Yosys parameter; a line with any other value cannot be read.
+UNSET = "unset"
+VIVADO_INVERSION = {"0": False, "1'b0": False, UNSET: False, "1": True, "1'b1": True}
+_CONNECTION = re.compile(r"\.(\w+)\s*\(\s*([^()\s]*)\s*\)")
 _MARK = "tt-harness project input"  # any report line with this in it must be readable
 _REPORT_LINE = re.compile(
     rf"{re.escape(_LINE)}(?P<port>\w+) net (?P<net>\S+) driver (?P<driver>\S+)"
-    r"(?: cell (?P<cell>\S+))?(?: clock (?P<clock>\S+))?(?: inverted (?P<inverted>[01]))?"
+    r"(?: cell (?P<cell>\S+))?(?: clock (?P<clock>\S+))?(?: inverted (?P<inverted>"
+    + "|".join(map(re.escape, sorted(VIVADO_INVERSION, key=len, reverse=True)))
+    + r"))?"
     r"(?: clear (?P<clear>\S+))?"
 )
 UNCONNECTED = "unconnected"
@@ -125,8 +132,8 @@ def instance_connections(top_verilog: str, instance: str) -> dict[str, str]:
     out = {}
     for line in blocks[0].splitlines():
         line = line.strip().rstrip(",")
-        if not line:
-            continue
+        if not line or line.startswith("//"):
+            continue  # a whole-line comment (LiteX writes "// Inputs." and "// Outputs.")
         m = _CONNECTION.fullmatch(line)
         if not m or not re.fullmatch(r"[A-Za-z_]\w*", m.group(2)):
             raise ValueError(f"instance {instance!r}: cannot read the connection {line!r}")
@@ -261,9 +268,13 @@ def vivado_tcl(nets: dict[str, str], report: str) -> str:
         "                set cpin [get_pins -quiet -of_objects $cell -filter {REF_PIN_NAME == C}]",
         "                set cnet [get_nets -quiet -of_objects $cpin]",
         '                if {[llength $cnet] == 1} { append extra " clock $cnet" }',
-        "                set inv [get_property -quiet IS_C_INVERTED $cell]",
-        """                if {$inv eq "1'b0" || $inv eq "0"} { append extra " inverted 0" }""",
-        """                if {$inv eq "1'b1" || $inv eq "1"} { append extra " inverted 1" }""",
+        # IS_C_INVERTED as Vivado reads it back, `unset` for an empty value; no field when
+        # the cell has no such property. `VIVADO_INVERSION` reads it.
+        "                if {[lsearch -exact [list_property $cell] IS_C_INVERTED] >= 0} {",
+        "                    set inv [get_property -quiet IS_C_INVERTED $cell]",
+        f'                    if {{$inv eq ""}} {{ set inv {UNSET} }}',
+        '                    append extra " inverted $inv"',
+        "                }",
         "                set clear none",
         '                if {$ref eq "FDCE" || $ref eq "FDPE"} {',
         f"                    set clear {UNCONNECTED}",
@@ -510,6 +521,45 @@ def yosys_driver_clocks(
     return out
 
 
+# The ground net as Vivado names it on a clock pin (TYPE GROUND); `yosys_constant_clocks`
+# gives a Yosys constant-0 clock bit the same name, so one expected net serves both reports.
+CONST0_NET = "<const0>"
+_CONSTANT_BITS = {"0": CONST0_NET, "1": "<const1>"}
+
+
+def yosys_constant_clocks(
+    netlist: dict, top: str, nets: dict[str, str]
+) -> dict[str, tuple[ClockTrace | None, ...]]:
+    """Per port and bit: for a flip-flop driver whose `C` is a constant bit, a `ClockTrace`
+    on the net `CONST0_NET` (constant 0) or `<const1>` with its polarity; None for any other
+    bit (no flip-flop, or a clock that is not a constant). For a clock that is stopped by
+    design (tied to 0), checked with `clock_offenders(..., CONST0_NET, (), None)`; a clock
+    from a buffer is None there, so it is refused."""
+    module = netlist["modules"][top]
+    driver = {}
+    for cell in module["cells"].values():
+        for port, direction in cell.get("port_directions", {}).items():
+            if direction == "output":
+                for bit in cell["connections"].get(port, []):
+                    driver[bit] = (cell["type"], port, cell)
+    out = {}
+    for port, name in nets.items():
+        net = module["netnames"].get(name)
+        traces: list[ClockTrace | None] = []
+        for bit in net["bits"] if net else []:
+            found = driver.get(bit)
+            clock_bits = found[2]["connections"].get("C", []) if found else []
+            ok = found is not None and found[0] in FLIP_FLOPS and found[1] == "Q"
+            if not ok or len(clock_bits) != 1 or clock_bits[0] not in _CONSTANT_BITS:
+                traces.append(None)
+                continue
+            traces.append(
+                ClockTrace((_CONSTANT_BITS[clock_bits[0]],), inverted=_inverted(found[2]))
+            )
+        out[port] = tuple(traces) if traces else (None,)
+    return out
+
+
 def parse_vivado_clocks(
     text: str, nets: dict[str, str]
 ) -> dict[str, tuple[ClockTrace | None, ...]]:
@@ -522,7 +572,7 @@ def parse_vivado_clocks(
     def trace(m: re.Match) -> ClockTrace | None:
         if not m.group("clock"):
             return None
-        inverted = None if m.group("inverted") is None else m.group("inverted") == "1"
+        inverted = VIVADO_INVERSION.get(m.group("inverted") or "")
         return ClockTrace((m.group("clock"),), inverted=inverted)
 
     found = _report_entries(text, nets)

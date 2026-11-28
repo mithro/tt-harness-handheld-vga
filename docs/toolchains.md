@@ -74,6 +74,91 @@ a subshell so its environment does not mix with the open-source tools:
 (source /opt/xilinx/Vivado/2025.2/settings64.sh && vivado -mode batch -source build.tcl)
 ```
 
+### The demo build
+
+```sh
+uv run tt-harness build-demo tt07/tt_um_tinytapeout_dvd_screensaver \
+    --demo tests/data/demo_build/tt07-dvd-screensaver-25175000.json \
+    --board arty --toolchain vivado    # or openxc7
+```
+
+[`tt_harness/demo_build.py`](../tt_harness/demo_build.py) builds
+[`HarnessSoC`](../tt_harness/soc/core.py) with one project for the Arty A7-35T
+([`tt_harness/boards/arty_demo.py`](../tt_harness/boards/arty_demo.py)), with the firmware and
+`demo.json` in its ROM, in either flow: [LiteX](https://github.com/enjoy-digital/litex)
+writes the Verilog, then
+[Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) or
+openXC7 ([Yosys](https://github.com/YosysHQ/yosys) and
+[nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx)) builds it. The output is under
+`build/demo/<board>-<toolchain>/<shuttle>/<macro>/`; the bitstream `arty_demo.bit` is written
+only when every gate below passes.
+
+| Clock | Source | Buffer | Frequency |
+|---|---|---|---|
+| `osc` | `clk100` | BUFG | 100 MHz |
+| `sys` | a flip-flop dividing `osc` | BUFG | 50 MHz |
+| `project` | the slot's MMCME2_ADV | BUFGCE | `clock_hz`, within 0.1% |
+
+| Gate | Vivado reads | Vivado requires | openXC7 reads | openXC7 requires |
+|---|---|---|---|---|
+| clocks constrained | `check_timing` | no item reported | the pre-pack script's clocks | a `ctx.addClock` per clock buffer |
+| setup timing | setup slack per clock | slack of 0 or more | nextpnr-xilinx Fmax per clock | Fmax at or above the clock |
+| hold timing | hold slack per clock | slack of 0 or more | nothing | nothing |
+| crossings | every endpoint per clock pair | marked source to marked destination | the Yosys netlist | marked source to marked destination |
+| crossing delay | `set_max_delay -datapath_only` | met | worst `Max delay` per clock pair | at most the budget |
+| project inputs | the routed design | [`input_gate`](../tt_harness/input_gate.py) passes | the Yosys netlist | `input_gate` passes |
+| part limits | routed utilisation | within `PART_LIMITS` | Yosys cells and placed bels | within `PART_LIMITS` |
+| MMCM feedback | the decoded bitstream | CLKFBIN from CLKFBOUT | the decoded bitstream | CLKFBIN from CLKFBOUT |
+| MMCM dividers | the routed MMCM's properties | the setting | the decoded bitstream | nextpnr-xilinx's encoding of the setting |
+
+Vivado reads the routed MMCM's `COMPENSATION` back as `INTERNAL` for the direct feedback
+loop, while the decoded bitstream of either flow has `COMP.Z_ZHOLD`; the decoded CLKFBIN
+source is the gate, and a running Vivado build keeps the read-back in
+`arty_demo.build.json` (`mmcm_readback`, absent from other builds).
+Vivado's bitstream is not held to nextpnr-xilinx's divider encoding: the two encode an
+odd-integer fractional divider differently
+([`docs/results/2026-11-spike-b-project-clock.md`](results/2026-11-spike-b-project-clock.md)).
+
+#### The stopped project clock
+
+With `clock_hz` 0 the SoC has no MMCM and the slot ties the project clock net to 0
+(`assign project_clk = 1'd0;` in the generated top, which the build requires). The gates
+then run as follows.
+
+| Gate | [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) requires | [openXC7](https://github.com/openXC7) requires |
+|---|---|---|
+| clocks constrained | exactly `osc` and `sys` | exactly `osc` and `sys` |
+| clock constraint | [`VIVADO_CLOCKS`](../tt_harness/demo_scripts.py) | [`ctx.addClock`](https://github.com/openXC7/nextpnr-xilinx/blob/bc9b234634cf80756b04ad4ea5f8e7a83293c425/common/arch_pybindings_shared.h#L15-L16) |
+| MMCM in the netlist | none | no clock buffer driven by an MMCM |
+| untimed endpoints | [`check_timing`](../tt_harness/demo_build.py)'s "due to constant clock" | nextpnr-xilinx's [constant nets](https://github.com/openXC7/nextpnr-xilinx/blob/bc9b234634cf80756b04ad4ea5f8e7a83293c425/xilinx/pack.cc#L922-L942) |
+| crossings | none | none |
+| project input driver | a constant or a flip-flop | a constant or a flip-flop |
+| project input flip-flop clock | `<const0>` on `C` | the constant bit `0` on `C` |
+| project input flip-flop inversion | none | none |
+| part limits | as running | as running |
+| MMCM in the decoded bitstream | none | none |
+
+`<const0>` is Vivado's ground net; `input_gate.yosys_constant_clocks` gives a Yosys
+constant-0 clock bit the same name, so one check serves both flows. The record's
+`limitations` say that the 0.1% check and the crossing budget do not apply, and that the
+flip-flops on the constant clock are not timed. The dvd_screensaver build at `clock_hz` 0
+(2026-11-29) passed in Vivado with 21 such endpoints.
+
+[nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx) packs the constant clock onto
+one of its two [constant nets](https://github.com/openXC7/nextpnr-xilinx/blob/bc9b234634cf80756b04ad4ea5f8e7a83293c425/xilinx/pack.cc#L922-L942) (`$PACKER_VCC_NET` in the dvd_screensaver build) and
+times that net at its 12 MHz default. The timing gate refuses a timed clock net it did not
+constrain, so a running build fails on such a net. A stopped build has no project clock to
+constrain: there the gate ignores the constant nets' `Max frequency` and `Max delay` lines
+and notes them in `build.log` as not timed.
+
+The crossing rules are in [`docs/cdc-constraints.md`](cdc-constraints.md). No false path and
+no clock group is set in either flow; the constraints LiteX writes are deleted.
+
+nextpnr-xilinx 0.8.2's chip database for `xc7a35tcsg324-1` offers 75 RAMB36 and 150
+RAMB18, the die it shares with the XC7A50T; the part has 50 block RAM tiles. A design it
+places and routes can be more than the part has, so the build checks the part's own limits
+(`arty_demo.PART_LIMITS`).
+
 ## Smoke test
 
 ```sh

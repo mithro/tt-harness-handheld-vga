@@ -1,0 +1,33 @@
+
+8. Printing statistics.
+
+=== arty_demo ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     5544 wires
+    22422 wire bits
+      391 public wires
+     4101 public wire bits
+        3 ports
+        3 port bits
+     7892 cells
+        2   BUFG
+      186   CARRY4
+        2   FDCE
+     2413   FDRE
+      102   FDSE
+        2   IBUF
+      113   INV
+     1001   LUT2
+      798   LUT3
+      811   LUT4
+     1615   LUT5
+      783   LUT6
+       10   MUXF7
+        1   MUXF8
+        1   OBUF
+        4   RAM32M
+       37   RAMB18E1
+       11   RAMB36E1
+

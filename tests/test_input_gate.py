@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,25 @@ def test_generated_top_connects_each_project_input_to_one_named_net(tmp_path: Pa
     ]
     assert kept == ["stimulus_rst_n"]
     assert input_gate.source_constants(text, NETS) == {"ena", "ui_in", "uio_in"}
+
+
+def test_litex_layout_comment_lines_and_aligned_ports_are_read(tmp_path: Path) -> None:
+    # LiteX's Verilog printer heads the connections with "// Inputs." and "// Outputs." and
+    # pads each port name to line up the parentheses: ".clk     (project_clk),".
+    text = _top_verilog(tmp_path)
+    commented = (
+        text.replace(f"{PROJECT_INSTANCE}(\n", f"{PROJECT_INSTANCE}(\n\t// Inputs.\n", 1)
+        .replace("\n);", "\n\n\t// Outputs.\n);", 1)
+        .replace(".rst_n(stimulus_rst_n)", ".rst_n   ( stimulus_rst_n )")
+    )
+    assert commented != text
+    assert input_gate.input_nets(commented, PROJECT_INSTANCE) == NETS
+    # A connection hidden behind a comment on the same line is still refused.
+    with pytest.raises(ValueError, match="cannot read the connection"):
+        input_gate.input_nets(
+            text.replace(".rst_n(stimulus_rst_n)", ".rst_n(stimulus_rst_n) // x"),
+            PROJECT_INSTANCE,
+        )
 
 
 def test_an_unknown_project_port_is_refused(tmp_path: Path) -> None:
@@ -642,6 +662,42 @@ def test_vivado_tcl_reports_the_clock_net_of_a_flip_flop_driver() -> None:
     assert 'append extra " clock $cnet"' in tcl and 'driver $kind$extra"' in tcl
 
 
+def test_vivado_reads_an_unset_clock_inversion_as_the_default() -> None:
+    # Vivado's own read-back (scripts/vivado_inversion_dump.py, two routed demo builds): an
+    # inferred flip-flop's IS_C_INVERTED is empty, an instantiated one's 1'b0; the report
+    # gives each as read, and the parser takes both to be 0 (as the Yosys walk reads an
+    # absent parameter).
+    text = (DATA / "vivado-inversion.txt").read_text()
+    nets = {
+        "ui_in": "slot_pin_ui_in",
+        "uio_in": "slot_pin_uio_in",
+        "ena": "slot_pin_ena",
+        "rst_n": "slot_pin_rst_n",
+    }
+    sections = re.split(r"^# (?:running|stopped)\n", text, flags=re.MULTILINE)[1:]
+    assert len(sections) == 2
+    for section in sections:
+        raw = {
+            m.group(1): m.group(2)
+            for m in re.finditer(
+                r"^dump: net \S+ cell (\S+) ref \S+ IS_C_INVERTED \{(.*)\} listed 1$",
+                section,
+                re.MULTILINE,
+            )
+        }
+        assert set(raw.values()) == {"", "1'b0"}
+        cells = [m.group(1) for m in re.finditer(r" cell (\S+) clock ", section)]
+        assert sorted(cells) == sorted(raw)
+        clocks = input_gate.parse_vivado_clocks(section, nets)
+        flops = [t for port in ("ui_in", "ena", "rst_n") for t in clocks[port]]
+        assert len(flops) == len(raw) and all(t.inverted is False for t in flops)
+        # A value Vivado read back as 1 is inverted; one the parser does not know is refused.
+        one = section.replace("inverted 1'b0", "inverted 1'b1")
+        assert input_gate.parse_vivado_clocks(one, nets)["rst_n"][0].inverted is True
+        with pytest.raises(ValueError, match="cannot be read"):
+            input_gate.parse_vivado_clocks(section.replace("inverted 1'b0", "inverted 1'bx"), nets)
+
+
 def _chain(hops: int) -> tuple[dict, dict, dict]:
     """The clock fixture with the `ena` flip-flop's clock behind `hops` plain buffers."""
     case = _clock_case()
@@ -890,7 +946,7 @@ def test_vivado_a_clear_from_a_constant_is_accepted_and_the_tcl_reports_the_clea
     tcl = input_gate.vivado_tcl(V_NETS, "r.rpt")
     assert "REF_PIN_NAME == CLR || REF_PIN_NAME == PRE" in tcl
     assert 'append extra " clear $clear"' in tcl and 'append extra " cell $cell"' in tcl
-    assert "IS_C_INVERTED" in tcl and 'append extra " inverted 1"' in tcl
+    assert "IS_C_INVERTED" in tcl and 'append extra " inverted $inv"' in tcl
 
 
 @pytest.mark.parametrize(
@@ -1019,3 +1075,39 @@ def test_vivado_an_inverted_clock_pin_is_an_offender() -> None:
     bad, clock_bad = _v_judge(_v_report(rst=_line("rst_n", "pin_rst_n", "FDCE", fields)))
     assert bad == []
     assert clock_bad == ["rst_n[0]: the clock pin is inverted (IS_C_INVERTED)"]
+
+
+def test_a_flip_flop_on_a_constant_clock_is_on_const0() -> None:
+    # The fixture's flip-flops with their clock tied to 0 (a stopped clock, as the demo build's
+    # slot ties it): each is a trace on CONST0_NET, and passes the stopped-clock check.
+    case = _clock_case()
+    cells = case["modules"][CLOCK_TOP]["cells"]
+    flops = [c for c in cells.values() if c["type"] in input_gate.FLIP_FLOPS]
+    for cell in flops:
+        cell["connections"]["C"] = ["0"]
+    drivers = input_gate.yosys_drivers(case, CLOCK_TOP, CLOCK_NETS)
+    clocks = input_gate.yosys_constant_clocks(case, CLOCK_TOP, CLOCK_NETS)
+    flop_bits = [
+        t
+        for port in clocks
+        for t, k in zip(clocks[port], drivers[port])
+        if k in input_gate.FLIP_FLOPS
+    ]
+    assert flop_bits and all(t == Trace((input_gate.CONST0_NET,)) for t in flop_bits)
+    assert input_gate.clock_offenders(drivers, clocks, input_gate.CONST0_NET, **NO_WALK) == []
+    # Tied to 1, or inverted: refused; a clock from a buffer is no constant: refused.
+    flops[0]["connections"]["C"] = ["1"]
+    clocks = input_gate.yosys_constant_clocks(case, CLOCK_TOP, CLOCK_NETS)
+    assert "not <const0>" in " ".join(
+        input_gate.clock_offenders(drivers, clocks, input_gate.CONST0_NET, **NO_WALK)
+    )
+    flops[0]["connections"]["C"] = ["0"]
+    flops[0].setdefault("parameters", {})["IS_C_INVERTED"] = "1"
+    clocks = input_gate.yosys_constant_clocks(case, CLOCK_TOP, CLOCK_NETS)
+    assert "inverted" in " ".join(
+        input_gate.clock_offenders(drivers, clocks, input_gate.CONST0_NET, **NO_WALK)
+    )
+    running = input_gate.yosys_constant_clocks(_clock_case(), CLOCK_TOP, CLOCK_NETS)
+    assert "no clock net" in " ".join(
+        input_gate.clock_offenders(drivers, running, input_gate.CONST0_NET, **NO_WALK)
+    )

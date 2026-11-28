@@ -23,7 +23,8 @@ from typing import Any
 
 PREFIX = "firmware limit: "
 
-MAX_TOKENS = 2048  # JSON tokens (jsmn's), 16 bytes each
+MAX_TOKENS = 2048  # JSON tokens (jsmn's), 8 bytes each (firmware/third_party/README.md)
+MAX_TEXT = 65536  # bytes of demo.json: the ROM's size; a token position is a 20-bit field
 MAX_PROJECTS = 32  # entries of "projects"
 MAX_STEPS = 512  # steps of all projects together
 MAX_DEPTH = 32  # nesting of arrays and objects (the top value is depth 0)
@@ -34,6 +35,7 @@ MAX_MS = 2**31 - 1  # duration_ms and wait_ms: the runner's clock is 32 bits, co
 MAX_U32 = 2**32 - 1  # address, subtile, clock_hz
 
 TOKENS = f"{PREFIX}more than {MAX_TOKENS} JSON tokens (DEMO_MAX_TOKENS)"
+TEXT = f"{PREFIX}more than {MAX_TEXT} bytes of JSON (DEMO_MAX_TEXT)"
 DEPTH = f"{PREFIX}JSON nested deeper than {MAX_DEPTH} (DEMO_MAX_DEPTH)"
 DIGITS = f"{PREFIX}a number with more than {MAX_DIGITS} significant digits (PY_MAX_DIGITS)"
 SHUTTLE = f"{PREFIX}a shuttle name longer than {SHUTTLE_MAX - 1} bytes (DEMO_SHUTTLE_MAX)"
@@ -55,19 +57,29 @@ ENTRY_FIELDS = (
 )
 
 
+# The message for a 32-bit value over its limit, in parts: PREFIX, where, VALUE_FIELD, the
+# field, VALUE_IS, the value, VALUE_MORE, the limit. The firmware builds it from the same
+# parts (`DEMO_VALUE_*` in the header).
+VALUE_FIELD = ': "'
+VALUE_IS = '" is '
+VALUE_MORE = ", more than "
+
+
 def value(where: str, field: str, v: int, limit: int) -> str:
-    return f'{PREFIX}{where}: "{field}" is {v}, more than {limit}'
+    return f"{PREFIX}{where}{VALUE_FIELD}{field}{VALUE_IS}{v}{VALUE_MORE}{limit}"
 
 
 def _c_string(text: str) -> str:
-    assert all(32 <= ord(c) < 127 and c not in '"\\' for c in text), text
-    return f'"{text}"'
+    assert all(32 <= ord(c) < 127 for c in text), text
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def header() -> str:
     """`firmware_limits.h`."""
     numbers = [
         ("DEMO_MAX_TOKENS", MAX_TOKENS),
+        ("DEMO_MAX_TEXT", MAX_TEXT),
         ("DEMO_MAX_PROJECTS", MAX_PROJECTS),
         ("DEMO_MAX_STEPS", MAX_STEPS),
         ("DEMO_MAX_DEPTH", MAX_DEPTH),
@@ -80,12 +92,16 @@ def header() -> str:
     strings = [
         ("DEMO_LIMIT_PREFIX", PREFIX),
         ("DEMO_MSG_TOKENS", TOKENS),
+        ("DEMO_MSG_TEXT", TEXT),
         ("DEMO_MSG_DEPTH", DEPTH),
         ("DEMO_MSG_DIGITS", DIGITS),
         ("DEMO_MSG_SHUTTLE", SHUTTLE),
         ("DEMO_MSG_PROJECTS", PROJECTS),
         ("DEMO_MSG_STEPS", STEPS),
         ("DEMO_MSG_NOT_SHOWN", NOT_SHOWN),
+        ("DEMO_VALUE_FIELD", VALUE_FIELD),
+        ("DEMO_VALUE_IS", VALUE_IS),
+        ("DEMO_VALUE_MORE", VALUE_MORE),
     ]
     lines = [
         "/* SPDX-License-Identifier: Apache-2.0 */",
@@ -115,7 +131,10 @@ def _significant_digits(literal: str) -> int:
 
 
 def _json_limit(text: str) -> str | None:
-    """The firmware's first limit on the JSON itself: tokens, then depth, then digits."""
+    """The firmware's first limit on the JSON itself: its length, then tokens, then depth,
+    then digits."""
+    if len(text.encode("utf-8", errors="surrogatepass")) > MAX_TEXT:
+        return TEXT
     longest = [0]
 
     def number(literal: str, convert: Any) -> Any:
@@ -129,23 +148,19 @@ def _json_limit(text: str) -> str | None:
         object_pairs_hook=lambda pairs: ("object", pairs),
     )
 
-    def walk(v: Any, depth: int) -> tuple[int, int]:  # (tokens, deepest)
+    # An explicit stack, not recursion: a deep file must not hit Python's recursion limit
+    # (nor change it for the whole process).
+    tokens, deepest = 0, 0
+    stack: list[tuple[Any, int]] = [(tree, 0)]
+    while stack:
+        v, depth = stack.pop()
+        tokens += 1
+        deepest = max(deepest, depth)
         if isinstance(v, tuple) and len(v) == 2 and v[0] == "object":
-            tokens, deepest = 1, depth
-            for _key, item in v[1]:
-                t, d = walk(item, depth + 1)
-                tokens, deepest = tokens + 1 + t, max(deepest, d)  # the key is a token
-            return tokens, deepest
-        if isinstance(v, list):
-            tokens, deepest = 1, depth
-            for item in v:
-                t, d = walk(item, depth + 1)
-                tokens, deepest = tokens + t, max(deepest, d)
-            return tokens, deepest
-        return 1, depth
-
-    sys.setrecursionlimit(max(sys.getrecursionlimit(), 10_000))
-    tokens, deepest = walk(tree, 0)
+            tokens += len(v[1])  # each key is a token
+            stack.extend((item, depth + 1) for _key, item in v[1])
+        elif isinstance(v, list):
+            stack.extend((item, depth + 1) for item in v)
     if tokens > MAX_TOKENS:
         return TOKENS
     if deepest > MAX_DEPTH:

@@ -1,0 +1,10 @@
+tt-harness constraint: project clock stopped
+tt-harness clock: osc period 10.000 generated 0
+tt-harness clock: sys period 20.000 generated 1
+tt-harness slack: osc setup none
+tt-harness slack: osc hold none
+tt-harness slack: sys setup 9.442
+tt-harness slack: sys hold 0.013
+tt-harness mmcm: none
+tt-harness cross: sys -> osc start sys_clk_div_reg role none end sys_clk_div_reg role none slack 8.410 requirement 10.000
+tt-harness cross: end
