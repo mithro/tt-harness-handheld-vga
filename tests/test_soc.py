@@ -360,7 +360,7 @@ def test_registers_read_back() -> None:
         assert (yield slot.pin_rst_n) == 1
         assert (yield soc.core.slot.gamepad.buttons) == 0xA5A5A5
         status = yield from read("slot_status")
-        assert status == 0b11, "locked and clock_running"
+        assert status == 0b111, "locked, clock_running and released (rst_n was written 1)"
         # The capture settings of the synthetic picture; the measured timing.
         for name, value in (
             ("vga_divider", 1),
