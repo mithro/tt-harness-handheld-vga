@@ -661,6 +661,15 @@ def test_vivado_tcl_reports_the_clock_net_of_a_flip_flop_driver() -> None:
     assert 'append extra " clock $cnet"' in tcl and 'driver $kind$extra"' in tcl
 
 
+def test_vivado_tcl_reads_an_unset_clock_inversion_as_the_default() -> None:
+    # Vivado leaves IS_C_INVERTED empty on a flip-flop it inferred (the primitive's default,
+    # 0) and sets 1'b0 on one instantiated with it, as the Yosys walk reads an absent one.
+    # Empty counts as 0 only where the cell has the property at all.
+    tcl = input_gate.vivado_tcl(NETS, "/out/project-inputs.rpt")
+    assert '$inv eq ""' in tcl
+    assert "[lsearch -exact [list_property $cell] IS_C_INVERTED] >= 0" in tcl
+
+
 def _chain(hops: int) -> tuple[dict, dict, dict]:
     """The clock fixture with the `ena` flip-flop's clock behind `hops` plain buffers."""
     case = _clock_case()

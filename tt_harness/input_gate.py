@@ -263,6 +263,9 @@ def vivado_tcl(nets: dict[str, str], report: str) -> str:
         '                if {[llength $cnet] == 1} { append extra " clock $cnet" }',
         "                set inv [get_property -quiet IS_C_INVERTED $cell]",
         """                if {$inv eq "1'b0" || $inv eq "0"} { append extra " inverted 0" }""",
+        # Unset (an inferred flip-flop): the primitive's default, 0, as `_inverted` reads an
+        # absent parameter; only where the cell has the property.
+        """                if {$inv eq "" && [lsearch -exact [list_property $cell] IS_C_INVERTED] >= 0} { append extra " inverted 0" }""",
         """                if {$inv eq "1'b1" || $inv eq "1"} { append extra " inverted 1" }""",
         "                set clear none",
         '                if {$ref eq "FDCE" || $ref eq "FDPE"} {',
