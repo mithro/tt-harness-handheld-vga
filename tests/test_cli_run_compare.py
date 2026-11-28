@@ -278,6 +278,15 @@ def test_existing_build_refuses_an_edited_bitstream(tmp_path):
     assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir) is None
 
 
+@pytest.mark.parametrize("text", ["[]", "null", '"a string"', "3"])
+def test_existing_build_with_a_record_that_is_not_an_object_is_an_error(tmp_path, text):
+    project = manifest.get(manifest.load(MANIFEST), ID)
+    sources, out_dir, _ = _built(tmp_path, project)
+    build.record_path(out_dir, "arty").write_text(text)
+    with pytest.raises(ValueError, match="is not a JSON object.*use --rebuild"):
+        cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir)
+
+
 def test_existing_build_without_a_record_is_rebuilt(tmp_path):
     project = manifest.get(manifest.load(MANIFEST), ID)
     sources, out_dir, _ = _built(tmp_path, project)

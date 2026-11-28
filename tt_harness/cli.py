@@ -476,6 +476,11 @@ def _existing_build(
         record = json.loads(record_file.read_text())
     except json.JSONDecodeError as e:
         raise ValueError(f"build record {record_file} is not JSON ({e}); use --rebuild") from e
+    if not isinstance(record, dict):
+        raise ValueError(
+            f"build record {record_file} is not a JSON object ({type(record).__name__}); "
+            "use --rebuild"
+        )
     identity = build.build_identity(project, board, toolchain, clocks, baud)
     if any(record.get(key) != value for key, value in identity.items()):
         return None
