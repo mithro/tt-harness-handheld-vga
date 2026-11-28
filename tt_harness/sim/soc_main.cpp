@@ -2,7 +2,7 @@
 //
 // Verilator harness for the demo build's SoC (tt_harness/soc/sim.py).
 //
-//     Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F
+//     Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F --uart-in-fd G
 //
 // Drives two unrelated clocks: sys_clk at S Hz and project_clk at P Hz (P = 0: the
 // project clock never toggles, as with clock_hz 0). Edges are scheduled on an exact
@@ -11,10 +11,14 @@
 // is decoded as 8N1 at B baud, sampled in the middle of each bit in system cycles, and
 // every received byte is written at once (unbuffered) to file descriptor F, a pipe of its
 // own (Verilator prints its messages on standard output), so a reader can stop the
-// simulation when it has seen enough. serial_rx is held idle (1).
+// simulation when it has seen enough. File descriptor G is read without blocking, one
+// byte whenever the line is idle (checked once a bit time), and each byte read is sent
+// to serial_rx as 8N1 at B baud, back to back; at its end of file serial_rx stays idle
+// (1) for good.
 //
 // Exit status: 2 bad arguments; 3 the cycle limit was reached; 4 framing error (a stop
-// bit that is 0); 5 the UART output cannot be written. The simulation otherwise runs
+// bit that is 0); 5 the UART output cannot be written; 6 the UART input cannot be read.
+// The simulation otherwise runs
 // until it is killed.
 
 #include <cerrno>
@@ -24,6 +28,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "Vtop.h"
@@ -37,7 +42,8 @@ constexpr uint64_t kPsPerSecond = 1000000000000ULL;
 [[noreturn]] void usage(const char* why) {
     std::fprintf(stderr,
                  "soc_main: %s\n"
-                 "usage: Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F\n",
+                 "usage: Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F "
+                 "--uart-in-fd G\n",
                  why);
     std::exit(2);
 }
@@ -96,12 +102,49 @@ struct Uart {
     }
 };
 
+// The host's side of serial_rx: 8N1, each bit held bit_cycles system cycles.
+struct UartTx {
+    double bit_cycles;
+    int fd;
+    bool open = true;
+    bool busy = false;
+    uint64_t start = 0;     // cycle the start bit began
+    uint64_t next_poll = 0;
+    unsigned frame = 0;     // start bit 0, data LSB first, stop bit 1
+
+    // Called once per system cycle; the line level, or -1 when the input cannot be read.
+    int step(uint64_t cycle) {
+        if (busy) {
+            const uint64_t bit = static_cast<uint64_t>((cycle - start) / bit_cycles);
+            if (bit < 10) return (frame >> bit) & 1;
+            busy = false;
+        }
+        if (!open || cycle < next_poll) return 1;
+        next_poll = cycle + static_cast<uint64_t>(bit_cycles);
+        unsigned char byte;
+        const ssize_t n = read(fd, &byte, 1);
+        if (n == 1) {
+            busy = true;
+            start = cycle;
+            frame = (static_cast<unsigned>(byte) << 1) | (1u << 9);
+            return 0;
+        }
+        if (n == 0) {
+            open = false;
+            return 1;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 1;
+        std::fprintf(stderr, "soc_main: cannot read the UART input: %s\n", std::strerror(errno));
+        return -1;
+    }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
     uint64_t sys_hz = 0, project_hz = 0, baud = 0, max_cycles = 0;
-    uint64_t uart_fd = 0;
-    bool have[5] = {false, false, false, false, false};
+    uint64_t uart_fd = 0, uart_in_fd = 0;
+    bool have[6] = {false, false, false, false, false, false};
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         if (a.rfind("+verilator", 0) == 0) continue;
@@ -122,11 +165,15 @@ int main(int argc, char** argv) {
         } else if (a == "--uart-fd") {
             uart_fd = parse_u64("--uart-fd", v);
             have[4] = true;
+        } else if (a == "--uart-in-fd") {
+            uart_in_fd = parse_u64("--uart-in-fd", v);
+            have[5] = true;
         } else {
             usage(("unknown argument " + a).c_str());
         }
     }
-    if (!(have[0] && have[1] && have[2] && have[3] && have[4])) usage("all five options are required");
+    if (!(have[0] && have[1] && have[2] && have[3] && have[4] && have[5]))
+        usage("all six options are required");
     if (sys_hz == 0 || baud == 0 || baud * 4 > sys_hz) usage("need 0 < 4 * baud <= sys-hz");
 
     auto context = std::make_unique<VerilatedContext>();
@@ -134,6 +181,13 @@ int main(int argc, char** argv) {
     auto top = std::make_unique<Vtop>(context.get());
 
     Uart uart{static_cast<double>(sys_hz) / static_cast<double>(baud)};
+    UartTx host{static_cast<double>(sys_hz) / static_cast<double>(baud),
+                static_cast<int>(uart_in_fd)};
+    const int flags = fcntl(host.fd, F_GETFL);
+    if (flags < 0 || fcntl(host.fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        std::fprintf(stderr, "soc_main: bad --uart-in-fd: %s\n", std::strerror(errno));
+        return 6;
+    }
     uint64_t sys_k = 1, proj_k = 1;  // index of each clock's next edge
     uint64_t cycle = 0;
     top->sys_clk = 0;
@@ -162,6 +216,9 @@ int main(int argc, char** argv) {
 
         cycle++;
         if (cycle == kResetCycles) top->sys_rst = 0;
+        const int rx = host.step(cycle);
+        if (rx < 0) return 6;
+        top->serial_rx = rx;  // applied with the next edge's eval
         const int got = uart.step(cycle, top->serial_tx);
         if (got == -2) {
             std::fprintf(stderr, "soc_main: framing error at cycle %llu\n",
