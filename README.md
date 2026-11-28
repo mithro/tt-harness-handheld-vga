@@ -93,7 +93,20 @@ environment variables:
 | `TT_VIDEOS_REPO` | `~/github/TinyTapeout/tinytapeout-vga-videos` | design manifest | [tinytapeout-vga-videos](https://github.com/mithro/tinytapeout-vga-videos) |
 | `TT_REFERENCE_DIR` | `~/github/TinyTapeout/tt-harness-fpga-vga/work/reference` | shared reference simulations | [tt-harness-fpga-vga](https://github.com/mithro/tt-harness-fpga-vga) |
 
-Both can also be given per command (`--videos-repo`, `--reference-dir`).
+The sub-commands that also take them as options:
+
+| Option | Overrides | Sub-commands |
+|---|---|---|
+| `--videos-repo` | `TT_VIDEOS_REPO` | `fetch` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `reference` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `build-compare` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `build-demo` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `verdict` |
+| `--videos-repo` | `TT_VIDEOS_REPO` | `run-compare` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `verdict` |
+| `--reference-dir` | `TT_REFERENCE_DIR` | `run-compare` |
+
+`pool-sim` reads the two variables only.
 
 ## Documentation
 
