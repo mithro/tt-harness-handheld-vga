@@ -77,7 +77,7 @@ and its record `arty_demo.build.json`: the project and its commit, the SHA-256 o
 `demo.json`, the firmware and the bitstream, the board, toolchain and part, `clock_hz` and
 the achieved clock (a fraction), `mmcm` (the setting; null with the clock stopped),
 `timing`, `crossings`, `feedback_source`, `input_drivers`, `resources`, `limitations`,
-`source_rewrites` and the tt-harness version. A running Vivado build adds `mmcm_readback`:
+`source_rewrites`, `prescreen_flagged` and the tt-harness version. A running Vivado build adds `mmcm_readback`:
 the routed MMCM's `COMPENSATION`, `DIVCLK_DIVIDE`, `CLKFBOUT_MULT_F`, `CLKOUT0_DIVIDE_F` and
 `CLKIN1_PERIOD` as Vivado reads them back; it is absent from every other build.
 """
@@ -200,6 +200,9 @@ class DemoBuildResult:
     crossings: dict[str, int]  # "a->b" -> how many paths (endpoints) the check saw
     resources: dict[str, float]  # LUT, FF, RAMB36, RAMB18, ...
     log: Path
+    # The pre-screen (`tt_harness.prescreen`) flagged latches, loops or clocks made in logic:
+    # a mismatch on this design is `nondeterministic` (`tt_harness.verdict`).
+    prescreen_flagged: bool
     limitations: Limitations = ()
     language: str = VERILOG
     source_rewrites: tuple[tuple[str, int], ...] = ()
@@ -1287,6 +1290,7 @@ def build(
         crossings=crossings,
         resources=resources,
         log=log,
+        prescreen_flagged=screen.flagged,
         limitations=tuple(limitations),
         language=language,
         source_rewrites=tuple(job.rewrites),
@@ -1312,6 +1316,7 @@ def build(
         "resources": resources,
         "limitations": limitations,
         "source_rewrites": [list(r) for r in job.rewrites],
+        "prescreen_flagged": screen.flagged,
         "firmware_sha256": _sha256(gen.firmware_image),
         "bitstream_sha256": _sha256(bitstream),
         "tt_harness_version": __version__,

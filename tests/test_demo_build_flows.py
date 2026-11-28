@@ -148,7 +148,7 @@ def _stopped_build(tmp_path: Path, monkeypatch, toolchain: str, readback, calls:
     monkeypatch.setattr(
         demo_build.prescreen,
         "check",
-        lambda sources, out: SimpleNamespace(sv_retried=False, derived_clocks=0),
+        lambda sources, out: SimpleNamespace(sv_retried=False, derived_clocks=0, flagged=True),
     )
     top_v = tmp_path / "arty_demo.v"
     top_v.write_text("assign project_clk = 1'd0;\n")
@@ -205,6 +205,8 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     record = json.loads(demo_build.record_path(result.bitstream.parent).read_text())
     assert record.get("mmcm_readback") == readback
     assert ("mmcm_readback" in record) == (readback is not None)
+    # The pre-screen's flag reaches the result and the record (the run's verdicts use it).
+    assert result.prescreen_flagged is True and record["prescreen_flagged"] is True
 
 
 @pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
