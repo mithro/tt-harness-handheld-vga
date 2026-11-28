@@ -490,6 +490,14 @@ def test_tool_versions_are_the_tools_own_words(
     assert build.tool_versions(toolchain) == want[toolchain]
 
 
+def test_python_packages_are_the_installed_gateware_generators() -> None:
+    from importlib import metadata
+
+    got = build.python_packages()
+    assert set(got) == {"migen", "litex", "litex-boards"}
+    assert got == {name: metadata.version(name) for name in got}
+
+
 def test_tool_versions_need_the_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(build.tools, "find", lambda name: None)
     monkeypatch.setattr(build.tools, "vivado_settings", lambda: None)
@@ -583,6 +591,7 @@ def test_build_compare_writes_its_record_on_success(
         "tt_harness_version": __version__,
         "flow_sha256": build.flow_sha256(),
         "tool_versions": FAKE_TOOLS["openxc7"],
+        "python_packages": build.python_packages(),
         "inputs": {"src/tt_um_test_counter.v": hashlib.sha256(source.read_bytes()).hexdigest()},
         "source_rewrites": [],
         "warnings": ["a fetch warning"],

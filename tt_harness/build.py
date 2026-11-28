@@ -110,6 +110,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from importlib import metadata
 from pathlib import Path
 from typing import Literal
 
@@ -1773,11 +1774,22 @@ def tool_versions(toolchain: str) -> dict[str, str]:
     raise ValueError(f"unknown toolchain {toolchain!r}; known: {', '.join(TOOLCHAINS)}")
 
 
+# The Python packages that generate the gateware the harness builds around a project.
+GATEWARE_PACKAGES = ("migen", "litex", "litex-boards")
+
+
+def python_packages() -> dict[str, str]:
+    """The installed versions of `GATEWARE_PACKAGES` (`importlib.metadata`); a missing one is
+    a `PackageNotFoundError`."""
+    return {name: metadata.version(name) for name in GATEWARE_PACKAGES}
+
+
 def build_identity(project: Project, board: str, toolchain: str, clocks: int, baud: int) -> dict:
     """What decides a compare bitstream besides the project's source files.
 
     `build_compare` records it; `run-compare` reuses a bitstream only when it is equal. The
-    harness's own part is `flow_sha256` (its files) and `tool_versions` (the tools').
+    harness's own part is `flow_sha256` (its files), `tool_versions` (the tools') and
+    `python_packages` (the gateware generators').
     """
     patch = project.patch
     return {
@@ -1794,6 +1806,7 @@ def build_identity(project: Project, board: str, toolchain: str, clocks: int, ba
         "tt_harness_version": __version__,
         "flow_sha256": flow_sha256(),
         "tool_versions": tool_versions(toolchain),
+        "python_packages": python_packages(),
     }
 
 

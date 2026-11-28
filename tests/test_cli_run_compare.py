@@ -283,6 +283,17 @@ def test_existing_build_refuses_another_tool_version(tmp_path, monkeypatch):
     assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir) is None
 
 
+def test_existing_build_refuses_another_gateware_package_version(tmp_path, monkeypatch):
+    project = manifest.get(manifest.load(MANIFEST), ID)
+    sources, out_dir, _ = _built(tmp_path, project)
+    assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir)
+    real = build.metadata.version
+    monkeypatch.setattr(
+        build.metadata, "version", lambda name: "0.0.0.other" if name == "litex" else real(name)
+    )
+    assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir) is None
+
+
 def test_existing_build_refuses_an_edited_source(tmp_path):
     project = manifest.get(manifest.load(MANIFEST), ID)
     sources, out_dir, _ = _built(tmp_path, project)
