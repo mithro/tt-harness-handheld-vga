@@ -89,8 +89,9 @@ class ArtyCrg(Module):
         self.comb += self.cd_sys.rst.eq(count != 0)
 
 
-def make_soc(plat, project: Project, demo_json: bytes) -> core.HarnessSoC:
-    """`HarnessSoC` for `project` on `plat`, with the CRG and the slot at `clock_hz`."""
+def make_soc(plat, project: Project, demo_json: bytes, atspeed_clocks: int) -> core.HarnessSoC:
+    """`HarnessSoC` for `project` on `plat`, with the CRG and the slot at `clock_hz`;
+    `atspeed_clocks` is N of the boot at-speed check (the reference's `clocks`)."""
     entry = core.demo_entry(demo_json, project.shuttle)
     if project.address is not None and entry.address != project.address:
         raise ValueError(
@@ -109,6 +110,7 @@ def make_soc(plat, project: Project, demo_json: bytes) -> core.HarnessSoC:
         with_readback=True,
         pmods=project.pmods,
         reference_ui_in=project.ui_in,
+        atspeed_clocks=atspeed_clocks,
     )
     soc.crg = ArtyCrg(clk100)
     return soc
@@ -127,7 +129,9 @@ class Generated:
     firmware_image: Path
 
 
-def generate(project: Project, demo_json: bytes, toolchain: str, out_dir: Path) -> Generated:
+def generate(
+    project: Project, demo_json: bytes, atspeed_clocks: int, toolchain: str, out_dir: Path
+) -> Generated:
     """Compile the firmware into the ROM and write the Verilog and pin constraints.
 
     LiteX's builder writes the Verilog (with `cdc.special_overrides()`, so every
@@ -138,7 +142,7 @@ def generate(project: Project, demo_json: bytes, toolchain: str, out_dir: Path) 
     """
     out_dir = Path(out_dir).resolve()
     plat = platform(toolchain)
-    soc = make_soc(plat, project, demo_json)
+    soc = make_soc(plat, project, demo_json, atspeed_clocks)
     builder = firmware.FirmwareBuilder(
         soc,
         output_dir=str(out_dir / "litex"),

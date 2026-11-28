@@ -19,7 +19,7 @@ errors are). Nothing else comes between the echo and that last line; the firmwar
 
 `Console` speaks it over any `Transport`: the fake firmware of the tests, the SoC simulation
 (`tt_harness.soc.sim.start`) or a board host's UART relay (`board_host.py console`, over SSH:
-`run_demo`).
+`tt_harness.host.run.run_demo`).
 
 `run_checks` is one demo run's checks, in this order: the boot report; `seg` and `state`; if
 the firmware refused `demo.json` nothing else (both verdicts `inconclusive`, and the
@@ -37,9 +37,7 @@ reason; `seg`, `state` and `mode` are facts the run needs, and failing to get th
 
 from __future__ import annotations
 
-import json
-import secrets
-import sys
+import dataclasses
 import time
 import zlib
 from collections.abc import Sequence
@@ -50,16 +48,14 @@ from typing import Literal, Protocol
 from tt_harness.demo.validate import gamepad_bits
 from tt_harness.demo_build import DemoBuildResult
 from tt_harness.host import readback
-from tt_harness.host import run as hw
 from tt_harness.host.readback import BlockError, FramebufferMatch, Picture
 from tt_harness.soc import core
-from tt_harness.soc.limits import MAX_MS
+from tt_harness.soc.limits import COMMAND_MAX, MAX_MS
 from tt_harness.verdict import Reference, Verdict, compare_crc
 
 BAUD = core.UART_BAUD
 BOOT_TIMEOUT_S = 30.0  # configuration to `demo ok`: the parse of the largest demo.json
 COMMAND_TIMEOUT_S = 10.0
-ATSPEED_MARGIN_S = 10.0  # beyond the N clocks themselves
 FB_FRAME_WAIT_S = 1.0  # the firmware waits for two frame ends before it sends
 MODE_WAIT_S = 5.0  # for the firmware's first steady measurement after the release
 MODE_POLL_S = 0.1
@@ -67,7 +63,6 @@ SEGMENTS = core.SEGMENTS
 LOG_NAME = "console.log"
 PNG_NAME = "framebuffer.png"
 REFERENCE_PNG_NAME = "reference-frame.png"
-_LISTENING = b"TTHR listening "
 
 
 class Transport(Protocol):
@@ -248,9 +243,11 @@ def parse_mode(line: str) -> Mode:
 class Console:
     """The demo build's console over a `Transport`; `received` is every byte that came.
 
-    `time_scale` is wall seconds per second of the firmware's time: 1 on a board; the SoC
-    simulation runs about 80 times slower than real time, and its tests give that. Every
-    timeout of the methods (in the firmware's seconds) is multiplied by it.
+    `time_scale` is wall seconds per second of the firmware's time: 1 on a board. The SoC
+    simulation ran 120 ms of firmware time in about 10 s of wall time (80 times slower than
+    real time) on the 88-thread build host; its tests give 400 (`SIM_SLOWDOWN` in
+    `tests/test_demo_console_sim.py`), five times that, so a slower or busier host does not
+    time out. Every timeout of the methods (in the firmware's seconds) is multiplied by it.
     """
 
     def __init__(self, transport: Transport, received: bytes = b"", *, time_scale: float) -> None:
@@ -336,6 +333,10 @@ class Console:
     def _send(self, command: str, deadline: float) -> None:
         if not command.isascii() or not command.isprintable() or not command:
             raise ValueError(f"not a console command: {command!r}")
+        if len(command) > COMMAND_MAX:
+            raise ValueError(
+                f"a console command is at most {COMMAND_MAX} bytes: {len(command)} in {command!r}"
+            )
         try:
             self.transport.write(command.encode() + b"\n")
         except EOFError as e:
@@ -426,17 +427,51 @@ class Console:
 
 
 def wait_mode(console: Console, wait_s: float) -> Mode:
-    """`mode`, asked again every `MODE_POLL_S` while it is `pending` or `no_signal`, until
-    `wait_s` has passed; the last answer (a design with no picture stays `no_signal`)."""
+    """`mode`, asked again while it is `pending` or `no_signal`, until `wait_s` of firmware
+    time has passed; the last answer (a design with no picture stays `no_signal`).
+
+    The deadline is in firmware time (scaled by `time_scale`); the pause between two polls,
+    `MODE_POLL_S`, is wall time and not scaled: each poll is itself a UART round trip that
+    takes firmware time, so in the simulation a scaled pause would only waste wall time."""
     deadline = console.deadline(wait_s)
     while (mode := console.mode(COMMAND_TIMEOUT_S)).status in ("pending", "no_signal"):
         if time.monotonic() >= deadline:
             break
-        time.sleep(MODE_POLL_S * console.time_scale)
+        time.sleep(MODE_POLL_S)
     return mode
 
 
+_CAPTURE_FIELDS = ("name", "divider", "h_offset", "v_offset", "h_step", "v_step")
+
+
+def capture_difference(mode: Mode, capture: readback.Capture) -> str | None:
+    """None when the board's capture settings (its `mode` line) are the reference's
+    `Capture`; else both, for the verdict's detail."""
+    board = {k: getattr(mode, k) for k in _CAPTURE_FIELDS}
+    ref = {k: getattr(capture, k) for k in _CAPTURE_FIELDS}
+    if board == ref:
+        return None
+
+    def show(d: dict) -> str:
+        return " ".join(f"{k}={v}" for k, v in d.items())
+
+    return f"the board captures {show(board)}; the reference's capture is {show(ref)}"
+
+
 # one run -------------------------------------------------------------------------------------
+
+
+def _match(
+    picture: Picture, mode: Mode, span: bytes, clock_hz: int, build: DemoBuildResult
+) -> FramebufferMatch:
+    """The read-back against the reference, only when the board captured as the reference
+    would be cut: a known mode with the same capture settings."""
+    if mode.status != "ok":
+        return readback.unusable(f"the board shows no known VGA mode: status={mode.status}")
+    capture = readback.reference_capture(span, clock_hz, picture.width, picture.height)
+    if capture is not None and (why := capture_difference(mode, capture)) is not None:
+        return dataclasses.replace(readback.unusable(why), capture=capture)
+    return readback.framebuffer_match(picture, span, clock_hz, build.prescreen_flagged)
 
 
 @dataclass(frozen=True)
@@ -484,13 +519,21 @@ def run_checks(
             why = f"the firmware refused demo.json at boot: {'; '.join(boot.errors)}"
             atspeed = _inconclusive(why)
             match = readback.unusable(f"the project is held off: {why}")
+        elif build.clock_hz == 0:
+            mode = console.mode(COMMAND_TIMEOUT_S)
+            why = "clock_hz is 0: the project clock is stopped"
+            atspeed = _inconclusive(f"no at-speed check: {why}")
+            match = readback.unusable(f"no picture to compare: {why}")
         else:
             mode = wait_mode(console, MODE_WAIT_S)
-            if build.clock_hz == 0:
-                atspeed = _inconclusive("clock_hz is 0: the project clock never runs")
+            if build.atspeed_clocks != n:
+                atspeed = _inconclusive(
+                    f"the build's boot at-speed check ran {build.atspeed_clocks} clocks; "
+                    f"the reference has {n}"
+                )
             else:
                 try:
-                    crc = console.atspeed(n, n / build.clock_hz + ATSPEED_MARGIN_S)
+                    crc = console.atspeed(n, COMMAND_TIMEOUT_S)
                     atspeed = compare_crc(crc, span, build.prescreen_flagged)
                 except ConsoleError as e:
                     atspeed = _inconclusive(f"the at-speed check gave no CRC: {e}")
@@ -507,9 +550,7 @@ def run_checks(
                     )
                 else:
                     png = readback.write_png(picture, out_dir / PNG_NAME)
-                    match = readback.framebuffer_match(
-                        picture, span, reference.clock_hz, build.prescreen_flagged
-                    )
+                    match = _match(picture, mode, span, reference.clock_hz, build)
                     if match.frame is not None:
                         readback.write_png(
                             readback.best_frame(match, span, picture.width, picture.height),
@@ -531,86 +572,6 @@ def run_checks(
         framebuffer_match=match,
         console_log=log,
     )
-
-
-class _Listening:
-    """A `Transport` on a board host's relay: skips everything up to its `listening` line."""
-
-    def __init__(self, duplex: hw.Duplex, timeout_s: float) -> None:
-        self.duplex = duplex
-        buf = bytearray()
-        deadline = time.monotonic() + timeout_s
-        while (at := buf.find(_LISTENING)) < 0 or buf.find(b"\n", at) < 0:
-            left = deadline - time.monotonic()
-            chunk = duplex.read(left) if left > 0 else b""
-            if not chunk:
-                said = bytes(buf[-300:]).decode(errors="replace")
-                raise hw.RunError(f"the console relay did not start listening: {said!r}")
-            buf += chunk
-        end = buf.find(b"\n", at)
-        self.listening = json.loads(bytes(buf[at + len(_LISTENING) : end]))
-        self.rest = bytes(buf[end + 1 :])
-
-    def write(self, data: bytes) -> None:
-        self.duplex.write(data)
-
-    def read(self, timeout_s: float) -> bytes:
-        return self.duplex.read(timeout_s)
-
-
-def run_demo(
-    build: DemoBuildResult,
-    board: hw.Board,
-    reference: Reference,
-    *,
-    out_dir: Path,
-    runner: hw.Runner | None = None,
-) -> DemoRunResult:
-    """Load `build` on `board` and run `run_checks` over its console.
-
-    The board host's activity check first (`BoardBusy`, nothing uploaded); then a private
-    directory with `board_host.py` and the bitstream; the console relay (`board_host.py
-    console`) is started and listening before the bitstream is loaded, so the boot report is
-    not missed; the directory is removed whatever happens (which also stops the relay).
-    """
-    hw.check_board(board)
-    bits = Path(build.bitstream).read_bytes()
-    if not hw._BITSTREAM.fullmatch(build.bitstream.name):
-        raise ValueError(f"bitstream file name {build.bitstream.name!r} is not plain")
-    runner = runner or hw.SshRunner(board)
-    activity = hw.board_activity(board, runner)
-    if activity.busy:
-        raise hw.BoardBusy(board, activity.reasons)
-    remote = f"/home/{board.user}/tt-harness-demo-{secrets.token_hex(6)}"
-    script = f"{remote}/{hw.REMOTE_SCRIPT.name}"
-    remote_bits = f"{remote}/{build.bitstream.name}"
-    duplex = None
-    failed = True
-    hw._must(runner, ["mkdir", "-m", "700", remote], f"creating {remote}")
-    try:
-        hw._upload(runner, {script: hw.REMOTE_SCRIPT.read_bytes(), remote_bits: bits})
-        argv = ["python3", script, "console", "--uart", board.uart, "--baud", str(BAUD)]
-        duplex = runner.duplex(hw._checked(argv))
-        transport = _Listening(duplex, hw.LISTEN_TIMEOUT_S)
-        hw._must(
-            runner,
-            ["openFPGALoader", *board.loader_args, remote_bits],
-            "loading the bitstream",
-            timeout=hw.LOAD_TIMEOUT_S,
-        )
-        console = Console(transport, transport.rest, time_scale=1.0)
-        result = run_checks(console, build, reference, out_dir)
-        failed = False
-    finally:
-        if duplex is not None:
-            duplex.close()
-        try:
-            hw._must(runner, ["rm", "-rf", "--", remote], f"removing {remote} from the board host")
-        except hw.RunError as e:
-            if not failed:
-                raise
-            print(f"tt-harness: warning: {e}", file=sys.stderr)
-    return result
 
 
 def describe_error_pattern(pattern: int) -> str:

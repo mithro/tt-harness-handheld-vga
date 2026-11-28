@@ -142,7 +142,8 @@ design's INTERNAL state stays where the stimulus left it.
 `uio_in` is the constant 0.
 
 Simulation: `sim_clock=True` instantiates no `ProjectClock` and leaves the clock of domain
-`project` for the test bench to drive; reset cells are emitted in their behavioural form so
+`project` for the test bench to drive (gated by `clock_enable_x`, the registered
+`clock_enable`, as the hardware's clock gate is: `tt_harness/sim/soc_main.cpp`); reset cells are emitted in their behavioural form so
 Verilator and Migen's Verilog output work. The real clock path (MMCM) is exercised by builds.
 `clock_hz == 0` (clock stopped, as on the demo board): no MMCM, the project clock is the
 constant 0, `locked` and `clock_running` read 0 and every system-side operation still
@@ -251,6 +252,9 @@ class ProjectSlot(Module):
         # request is low, so after the release was written, with whatever `ena`,
         # `gamepad_enable` and `ui_in` are then.
         ce_x = Signal()
+        # The registered clock enable that gates the project clock (ProjectClock.enable); the
+        # SoC simulation, which drives the clock itself, gates it with this signal too.
+        self.clock_enable_x = ce_x
         self.rst_req = rst_req = Signal(reset=1)
         mark(ce_x, CDC_SOURCE)  # read by ProjectClock's enable synchroniser
         mark(rst_req, CDC_SOURCE)  # the asynchronous clear of the reset flops

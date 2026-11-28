@@ -42,6 +42,7 @@ WHITE = vga.pack(3, 3, 3)
 GREEN = vga.pack(0, 3, 0)
 FB_WIDTH = sim.FB_SIZE[0]
 SEVENSEG_ERROR_PATTERN = 0x79  # "E": segments a, d, e, f, g (firmware/main.c)
+ATSPEED_CLOCKS = 100_000  # N of the boot at-speed check: about 4 ms at 25.175 MHz
 
 pytestmark = [
     pytest.mark.toolchain,
@@ -90,6 +91,7 @@ def test_sim_boots_runs_dvd_screensaver_and_reports_mode(tmp_path: Path) -> None
     result = sim.run(
         src,
         demo(project),
+        ATSPEED_CLOCKS,
         until=lambda text: any(
             ln.startswith("mode ") and "status=ok" in ln for ln in complete(text)
         ),
@@ -147,6 +149,7 @@ def test_sim_invalid_demo_is_loud_and_project_stays_disabled(tmp_path: Path) -> 
     result = sim.run(
         src,
         demo(project),  # the build validates this one
+        ATSPEED_CLOCKS,
         until=lambda text: any(ln.startswith("error display ") for ln in complete(text)),
         max_cycles=40_000_000,
         out_dir=tmp_path,
@@ -207,6 +210,7 @@ def test_sim_gamepad_step_reaches_the_design(tmp_path: Path) -> None:
     result = sim.run(
         src,
         demo(project, steps=steps),
+        ATSPEED_CLOCKS,
         until=until,
         max_cycles=60_000_000,
         out_dir=tmp_path,
@@ -261,6 +265,7 @@ def test_sim_with_clock_hz_0_nothing_waits_on_the_project_clock(tmp_path: Path) 
     result = sim.run(
         _counter(),
         demo_json,
+        ATSPEED_CLOCKS,
         until=until,
         max_cycles=10_000_000,  # 200 ms: nothing may wait for the project clock
         out_dir=tmp_path,

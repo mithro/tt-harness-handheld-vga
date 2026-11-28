@@ -64,6 +64,7 @@ _IO = (
     ("sys_rst", 0, Pins(1)),
     ("serial", 0, Subsignal("tx", Pins(1)), Subsignal("rx", Pins(1))),
     ("project_clk", 0, Pins(1)),
+    ("project_clk_enable", 0, Pins(1)),
 )
 
 
@@ -97,12 +98,14 @@ def plain(text: str) -> str:
 
 
 def platform() -> SimPlatform:
-    """The LiteX simulation platform: `sys_clk`, `sys_rst`, `serial`, `project_clk`."""
+    """The LiteX simulation platform: `sys_clk`, `sys_rst`, `serial`, `project_clk` and
+    `project_clk_enable` (an output: the slot's clock enable, which gates the bench's clock)."""
     return SimPlatform("SIM", list(_IO))
 
 
-def build_soc(sources: Sources, demo_json: bytes):
-    """`HarnessSoC` for `sources`' project on the simulation platform, with its CRG."""
+def build_soc(sources: Sources, demo_json: bytes, atspeed_clocks: int):
+    """`HarnessSoC` for `sources`' project on the simulation platform, with its CRG;
+    `atspeed_clocks` is N of the firmware's boot at-speed check."""
     project = sources.project
     entry = core.demo_entry(demo_json, project.shuttle)
     if project.address is not None and entry.address != project.address:
@@ -122,9 +125,15 @@ def build_soc(sources: Sources, demo_json: bytes):
         with_readback=True,
         pmods=project.pmods,
         reference_ui_in=project.ui_in,
+        atspeed_clocks=atspeed_clocks,
     )
     soc.crg = CRG(plat.request("sys_clk"), rst=plat.request("sys_rst"))
-    soc.comb += ClockSignal("project").eq(plat.request("project_clk"))
+    soc.comb += [
+        ClockSignal("project").eq(plat.request("project_clk")),
+        # The bench gates its project clock with the slot's registered clock enable, as the
+        # hardware's clock gate does (soc_main.cpp).
+        plat.request("project_clk_enable").eq(slot.clock_enable_x),
+    ]
     return soc
 
 
@@ -219,6 +228,7 @@ class Session:
 def start(
     sources: Sources,
     demo_json: bytes,
+    atspeed_clocks: int,
     max_cycles: int,
     *,
     out_dir: Path | None = None,
@@ -235,7 +245,7 @@ def start(
     for stale in (log, out_dir / "uart.bin"):
         stale.unlink(missing_ok=True)
 
-    soc = build_soc(sources, demo_json)
+    soc = build_soc(sources, demo_json, atspeed_clocks)
     gateware = _generate(
         soc,
         out_dir / "litex",
@@ -292,6 +302,7 @@ def start(
 def run(
     sources: Sources,
     demo_json: bytes,
+    atspeed_clocks: int,
     until: Callable[[str], bool],
     max_cycles: int,
     *,
@@ -314,6 +325,7 @@ def run(
     session = start(
         sources,
         demo_json,
+        atspeed_clocks,
         max_cycles,
         out_dir=out_dir,
         fb_probes=fb_probes,

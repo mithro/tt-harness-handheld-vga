@@ -62,10 +62,12 @@ builds use it the same way. At boot it
 2. checks the embedded `demo.json` ([`demo_parse.c`](../firmware/demo_parse.c), the messages of
    [`tt_harness/demo/validate.py`](../tt_harness/demo/validate.py) byte for byte) and the
    build's own conditions (one project; its `clock_hz` is the slot's);
-3. runs it with the demo board's runner ([`runner.c`](../firmware/runner.c),
+3. runs the boot at-speed check ("The boot at-speed check" below), then puts the slot back in
+   its power-up state;
+4. runs it with the demo board's runner ([`runner.c`](../firmware/runner.c),
    [`docs/demo-runner.md`](demo-runner.md)): the selection writes `ena`, the clock and `ui_in`
    (and the first steps), then `rst_n` is released once;
-4. reports the clock, classifies the VGA mode from the measured counters once `locked`
+5. reports the clock, classifies the VGA mode from the measured counters once `locked`
    ([`vga_mode.c`](../firmware/vga_mode.c), the C form of `vga.classify`) and programs the
    capture with it.
 
@@ -107,6 +109,19 @@ milliseconds since boot.
 | --- | --- |
 | `projects` | number of projects |
 | `steps` | number of steps in all projects |
+
+#### `atspeed`
+
+The boot at-speed check, after `demo ok`.
+
+| Field | Value |
+| --- | --- |
+| `t_ms` | when it ended |
+| `clocks` | `info_atspeed_clocks` |
+| `status` | `ok` or `not_run` |
+| `crc` | `atspeed_crc`: `0x` and eight hex digits (only with `ok`) |
+
+With `not_run` an `error msg=` line follows with the reason.
 
 #### `demo error`
 
@@ -230,7 +245,7 @@ no known mode) or `no_signal`. The fields present for each:
 
 ### Console commands
 
-The host sends one command per line, printable ASCII, at most 39 bytes, ended by a newline (a
+The host sends one command per line, printable ASCII, at most 39 bytes (`COMMAND_MAX`), ended by a newline (a
 carriage return is ignored). The firmware ([`main.c`](../firmware/main.c), "console
 commands") answers in order:
 
@@ -253,27 +268,56 @@ line. The host side is
 | `press 0xWWWWWW MS` | one `press` line | refused |
 
 "Held off" is the firmware after it refused `demo.json` (see "The error pattern"): it goes on
-answering commands, and `atspeed` and `press` get `error msg=the project is held off:
-demo.json was refused`.
+answering commands. `press` gets `error msg=the project is held off: demo.json was refused`
+and `atspeed` gets `error msg=no at-speed check: demo.json was refused`.
 
 #### `atspeed N`
 
-`N` is decimal, 1 to 4294967295 project clocks. The firmware starts the at-speed check
-(`atspeed_clocks`, `atspeed_control.start`) and waits for `atspeed_status.done`, at most
-`N * 1000 / clock_hz + 100` ms; past that it aborts the check and answers `error`. Refused
-while `slot_status.clock_running` is 0. After the check, or the abort, the design gets a 2 ms
-reset pulse (`rst_n` 0, then back to its level before), reported after the last line as
-`state t_ms=... rst_n=<level> source=atspeed`.
+`N` is decimal, 1 to 4294967295 project clocks. The answer is the stored result of the boot
+at-speed check; nothing runs.
 
-The CRC equals the reference's only for a design whose outputs after a reset do not
-depend on what it did before: the reference starts at power-up. A register that `rst_n`
-does not clear breaks this (both screensavers of the pool keep `prev_y`;
-[`tests/test_demo_console_sim.py`](../tests/test_demo_console_sim.py)).
+| Case | Answer |
+| --- | --- |
+| `N` is `info_atspeed_clocks` | one `atspeed` line |
+| another `N` | `error` |
+| the boot check did not run | `error` with its reason |
 
 | Field | Value |
 | --- | --- |
 | `clocks` | `N` |
 | `crc` | `atspeed_crc`: `0x` and eight hex digits |
+
+#### The boot at-speed check
+
+The reference starts from the design's power-up state, so the check runs once, from the first
+release of reset after configuration, before the runner starts
+([`main.c`](../firmware/main.c), `boot_atspeed`):
+
+1. `slot_clock_enable` 1, then a wait for `slot_status.clock_running` (at most 100 ms);
+2. `slot_rst_n` 1, then at once `atspeed_clocks` = `info_atspeed_clocks` and
+   `atspeed_control.start`;
+3. a wait for `atspeed_status.done`, at most `N * 1000 / clock_hz + ATSPEED_MARGIN_MS` ms
+   (`ATSPEED_MARGIN_MS` is 100, from
+   [`tt_harness/soc/limits.py`](../tt_harness/soc/limits.py)); past that,
+   `atspeed_control.abort`;
+4. `slot_rst_n` 0 and `slot_clock_enable` 0;
+5. the `atspeed` line.
+
+The check's own reset comes a few dozen project clocks after the release, within the design's
+first line, so a register that `rst_n` does not clear still holds its power-up value. A second
+check would start from what the design did in the first, so another check needs a new
+configuration (load the bitstream again).
+
+| Case | `status` | Reason |
+| --- | --- | --- |
+| `clock_hz` 0 | `not_run` | the project clock is stopped |
+| `demo.json` refused | none | no `atspeed` line |
+| time limit over `DEMO_MAX_MS` | `not_run` | the limit does not fit |
+| no running clock in 100 ms | `not_run` | the clock did not start |
+| not done in its time limit | `not_run` | it did not finish |
+
+`N` is the reference's `clocks`: `build-demo` loads the reference and builds it into
+`info_atspeed_clocks`, and the build refuses an `N` whose time limit does not fit.
 
 #### `mode`
 
@@ -657,6 +701,7 @@ zlib CRC-32 of the first N bytes of `uo_out` from the first reset clock, valid w
 | `info_fb_width` | `0xf000a810` | 1 | 16 | read-only | - |
 | `info_fb_height` | `0xf000a814` | 1 | 16 | read-only | - |
 | `info_pmods` | `0xf000a818` | 1 | 7 | read-only | - |
+| `info_atspeed_clocks` | `0xf000a81c` | 1 | 32 | read-only | - |
 
 #### `info_clock_hz`
 
@@ -699,6 +744,10 @@ The project's declared Pmods.
 - `qspi_pmod`: The project declares the `qspi-pmod` Pmod.
 - `uart_pmod`: The project declares the `uart-pmod` Pmod.
 - `uart_usb`: The project declares the `uart-usb` Pmod.
+
+#### `info_atspeed_clocks`
+
+N of the boot at-speed check: the reference's clock count.
 
 ### CSR memories
 

@@ -185,6 +185,7 @@ def _stopped_build(tmp_path: Path, monkeypatch, toolchain: str, readback, calls:
         "arty",
         toolchain,
         tmp_path / "out",
+        atspeed_clocks=6_000_000,
         sources=sources,
     )
 
@@ -207,6 +208,7 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
     assert ("mmcm_readback" in record) == (readback is not None)
     # The pre-screen's flag reaches the result and the record (the run's verdicts use it).
     assert result.prescreen_flagged is True and record["prescreen_flagged"] is True
+    assert result.atspeed_clocks == record["atspeed_clocks"] == 6_000_000
 
 
 @pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)

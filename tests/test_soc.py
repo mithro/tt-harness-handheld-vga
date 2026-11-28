@@ -59,6 +59,9 @@ def demo(clock_hz: int = CLOCK_HZ, shuttle: str = "tt00", projects: int = 1, **e
     return json.dumps({"version": 1, "shuttle": shuttle, "projects": [one] * projects}).encode()
 
 
+ATSPEED_CLOCKS = 1000  # N of the firmware's boot at-speed check, small: nothing compares it
+
+
 def sim_slot(clock_hz: int = CLOCK_HZ) -> ProjectSlot:
     return ProjectSlot(None, Signal(), 100_000_000, clock_hz, sim_clock=True)
 
@@ -75,6 +78,7 @@ def soc_for_test(**kw) -> core.HarnessSoC:
         "with_readback": True,
         "pmods": ("tiny-vga", "gamepad"),
         "reference_ui_in": 0x5A,
+        "atspeed_clocks": ATSPEED_CLOCKS,
         "cpu_type": None,
         "sevenseg_window_log2": 3,
     }
@@ -342,6 +346,7 @@ def test_registers_read_back() -> None:
         assert (yield from read("info_clock_hz_den")) == 1
         assert (yield from read("info_fb_width")) == 4
         assert (yield from read("info_fb_height")) == 2
+        assert (yield from read("info_atspeed_clocks")) == ATSPEED_CLOCKS
         pmods = yield from read("info_pmods")
         assert pmods == (1 << core.PMODS.index("tiny-vga")) | (1 << core.PMODS.index("gamepad"))
         # Every writable register reads back what was written.
@@ -504,6 +509,7 @@ def test_soc_boots_and_prints_banner(tmp_path: Path) -> None:
     result = sim.run(
         _counter(),
         demo(),
+        ATSPEED_CLOCKS,
         until=booted,
         max_cycles=20_000_000,
         out_dir=tmp_path,
@@ -515,3 +521,24 @@ def test_soc_boots_and_prints_banner(tmp_path: Path) -> None:
         f" fb_width=320 fb_height=240 demo_json_bytes={len(demo())}"
     )
     assert lines[1] == "demo ok projects=1 steps=0"
+
+
+def test_an_atspeed_n_whose_time_limit_does_not_fit_is_refused() -> None:
+    # The firmware waits clocks * 1000 / clock_hz + ATSPEED_MARGIN_MS ms on a 32-bit clock
+    # compared signed: an N past that is refused by the build, not wrapped in the firmware.
+    from tt_harness.soc import limits
+
+    biggest = (limits.MAX_MS - limits.ATSPEED_MARGIN_MS) * 1000 // 1000  # at 1 kHz
+    assert limits.atspeed_limit_ms(biggest, 1000) == limits.MAX_MS
+    with pytest.raises(ValueError, match="more than"):
+        limits.atspeed_limit_ms(biggest + 1000, 1000)
+    with pytest.raises(ValueError, match="more than"):
+        limits.atspeed_limit_ms(limits.MAX_U32, 1)
+    with pytest.raises(ValueError, match="1.."):
+        limits.atspeed_limit_ms(0, CLOCK_HZ)
+    # The SoC checks N through the same function. A clock slow enough to overflow (under 2 Hz)
+    # is refused by the SoC for other reasons (the seven-segment sampler), so the SoC's own
+    # refusal is shown with an N out of range.
+    for bad in (0, limits.MAX_U32 + 1):
+        with pytest.raises(ValueError, match="at-speed clocks must be 1.."):
+            soc_for_test(atspeed_clocks=bad)

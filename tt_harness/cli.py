@@ -138,6 +138,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="default: <repo>/build/demo/<board>-<toolchain>/<shuttle>/<macro>",
     )
+    bd_p.add_argument(
+        "--reference-dir",
+        type=Path,
+        default=None,
+        help="shared reference files, for N of the boot at-speed check (its `clocks`) "
+        "(default: $TT_REFERENCE_DIR)",
+    )
     bd_p.set_defaults(func=_cmd_build_demo)
 
     verdict_p = sub.add_parser(
@@ -403,6 +410,11 @@ def _cmd_build_demo(args: argparse.Namespace) -> int:
     try:
         projects = manifest.load(args.videos_repo or manifest.default_videos_repo())
         project = manifest.get(projects, args.project)
+        step = "reference"
+        ref = verdict.load_reference(
+            args.reference_dir or verdict.default_reference_dir(), args.project
+        )
+        verdict.check_matches(ref, project, RESET_CLOCKS)
         step = "fetch"
         sources = _fetch(project, args)
         out_dir = args.out_dir or (
@@ -420,6 +432,7 @@ def _cmd_build_demo(args: argparse.Namespace) -> int:
             args.board,
             args.toolchain,
             out_dir,
+            atspeed_clocks=ref.clocks,
             jobs=args.jobs,
             sources=sources,
         )
@@ -431,8 +444,8 @@ def _cmd_build_demo(args: argparse.Namespace) -> int:
         return 1
     except (
         KeyError,
-        ValueError,
-        FileNotFoundError,
+        ValueError,  # ReferenceInvalid is a ValueError
+        OSError,
         fetch.FetchError,
         build.BuildError,
     ) as e:
@@ -724,6 +737,7 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
             args.board,
             args.toolchain,
             build_dir,
+            atspeed_clocks=ref.clocks,
             jobs=args.jobs,
             sources=sources,
         )
@@ -732,7 +746,7 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
             REPO / "work" / "demo-runs" / project.shuttle / project.macro / args.toolchain
         )
         runner = hw.SshRunner(board, known_hosts=args.known_hosts)
-        result = demo_console.run_demo(built, board, ref, out_dir=out_dir, runner=runner)
+        result = hw.run_demo(built, board, ref, out_dir=out_dir, runner=runner)
     except DemoError as e:
         print(f"{where}: demo.json: {'; '.join(e.errors)}", file=sys.stderr)
         return 2

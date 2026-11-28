@@ -11,6 +11,7 @@ may come before the echo.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import zlib
@@ -26,9 +27,11 @@ from tt_harness.demo.validate import gamepad_bits
 from tt_harness.host import board_host, demo_console, readback, run
 from tt_harness.host.demo_console import Console, ConsoleError
 from tt_harness.host.readback import Picture
+from tt_harness.soc import limits
 
 ID = "tt07/tt_um_tinytapeout_dvd_screensaver"
 DUMP = _dump(4)
+CLOCKS = len(DUMP)  # N of the boot at-speed check: the whole reference
 BOARD = run.Board(host="ps1.fpgas.online", port=10722, uart=UART)
 ERROR_PATTERN = 0x79
 
@@ -163,6 +166,7 @@ def build_result(tmp_path: Path, flagged: bool = False) -> demo_build.DemoBuildR
         resources={},
         log=tmp_path / "build.log",
         prescreen_flagged=flagged,
+        atspeed_clocks=CLOCKS,
     )
 
 
@@ -377,7 +381,7 @@ class DemoHost(FakeHost):
 
 def test_run_demo_loads_after_the_console_listens_and_cleans_up(tmp_path: Path) -> None:
     host = DemoHost(FakeFirmware())
-    result = demo_console.run_demo(
+    result = run.run_demo(
         build_result(tmp_path), BOARD, reference(), out_dir=tmp_path / "run", runner=host
     )
     assert result.atspeed.kind == "exact"
@@ -395,7 +399,7 @@ def test_run_demo_loads_after_the_console_listens_and_cleans_up(tmp_path: Path) 
 def test_run_demo_refuses_a_busy_board(tmp_path: Path) -> None:
     host = DemoHost(FakeFirmware(), probe=probe(terminals=[terminal(30)]))
     with pytest.raises(run.BoardBusy):
-        demo_console.run_demo(
+        run.run_demo(
             build_result(tmp_path), BOARD, reference(), out_dir=tmp_path / "run", runner=host
         )
     assert not host.ran("mkdir") and not host.ran("openFPGALoader")
@@ -476,8 +480,8 @@ def _cli_env(tmp_path: Path, monkeypatch, firmware: FakeFirmware):
     monkeypatch.setattr(cli, "_fetch", lambda project, args: None)
     builds = []
 
-    def fake_build(project_id, demo, board, toolchain, out_dir, *, jobs, sources):
-        builds.append((project_id, board, toolchain))
+    def fake_build(project_id, demo, board, toolchain, out_dir, *, atspeed_clocks, jobs, sources):
+        builds.append((project_id, board, toolchain, atspeed_clocks))
         return build_result(tmp_path)
 
     monkeypatch.setattr(cli.demo_build, "build", fake_build)
@@ -506,7 +510,7 @@ def test_cli_run_demo_prints_the_verdicts(tmp_path: Path, monkeypatch, capsys) -
     assert cli.main(argv) == 0
     out, err = capsys.readouterr()
     doc = json.loads(out)
-    assert builds == [(ID, "arty", "vivado")]
+    assert builds == [(ID, "arty", "vivado", CLOCKS)]  # N is the reference's clocks
     assert doc["atspeed"]["verdict"] == "exact"
     assert doc["atspeed"]["crc"] == f"0x{zlib.crc32(DUMP):08x}"
     assert doc["framebuffer"]["verdict"] == "exact"
@@ -552,3 +556,78 @@ def test_a_design_without_a_picture_stays_no_signal(tmp_path, monkeypatch) -> No
     fw = FakeFirmware(modes_before=("mode t_ms=2 status=no_signal",) * 1_000_000)
     result = checks(tmp_path, fw)
     assert result.mode.status == "no_signal"
+
+
+# fix round 1 -------------------------------------------------------------------------------
+
+
+def _build(tmp_path: Path, **changes) -> demo_build.DemoBuildResult:
+    return dataclasses.replace(build_result(tmp_path), **changes)
+
+
+def test_a_stopped_clock_makes_both_verdicts_inconclusive(tmp_path: Path) -> None:
+    fw = FakeFirmware()
+    result = demo_console.run_checks(
+        Console(fw, time_scale=1.0),
+        _build(tmp_path, clock_hz=0),
+        reference(DUMP),
+        tmp_path / "run",
+    )
+    for v in (result.atspeed, result.framebuffer_match.verdict):
+        assert v.kind == "inconclusive" and "stopped" in v.detail
+    assert not any(c.startswith(("atspeed", "fb")) for c in fw.commands)
+
+
+def test_a_build_of_another_n_makes_the_atspeed_check_inconclusive(tmp_path: Path) -> None:
+    fw = FakeFirmware()
+    result = demo_console.run_checks(
+        Console(fw, time_scale=1.0),
+        _build(tmp_path, atspeed_clocks=CLOCKS - 1),
+        reference(DUMP),
+        tmp_path / "run",
+    )
+    assert result.atspeed.kind == "inconclusive"
+    assert f"{CLOCKS - 1}" in result.atspeed.detail and f"{CLOCKS}" in result.atspeed.detail
+    assert not any(c.startswith("atspeed") for c in fw.commands)
+
+
+def test_a_board_capture_unlike_the_reference_makes_the_framebuffer_inconclusive(
+    tmp_path: Path,
+) -> None:
+    other = MODE_OK.replace("v_offset=35", "v_offset=36")
+    fw = FakeFirmware(modes_before=(other,) * 1000)
+    result = checks(tmp_path, fw)
+    v = result.framebuffer_match.verdict
+    assert v.kind == "inconclusive"
+    assert "v_offset=36" in v.detail and "v_offset=35" in v.detail
+    assert result.framebuffer is not None  # the read-back is still kept as a PNG
+
+
+def test_a_board_without_a_known_mode_makes_the_framebuffer_inconclusive(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(demo_console, "MODE_WAIT_S", 0.0)
+    fw = FakeFirmware(modes_before=("mode t_ms=2 status=no_signal",) * 1000)
+    result = checks(tmp_path, fw)
+    v = result.framebuffer_match.verdict
+    assert v.kind == "inconclusive" and "no_signal" in v.detail
+
+
+def test_an_over_long_command_is_refused_before_it_is_sent() -> None:
+    fw = FakeFirmware()
+    console = Console(fw, time_scale=1.0)
+    with pytest.raises(ValueError, match=f"at most {limits.COMMAND_MAX}"):
+        console.command("x" * (limits.COMMAND_MAX + 1), 1.0)
+    assert fw.commands == []
+
+
+def test_wait_mode_spaces_its_polls_in_wall_time(monkeypatch) -> None:
+    # In the simulation a firmware second is many wall seconds: the deadline is scaled, the
+    # pause between polls is not (each poll is itself a UART round trip in firmware time).
+    slept = []
+    monkeypatch.setattr(demo_console.time, "sleep", slept.append)
+    fw = FakeFirmware(modes_before=("mode t_ms=2 status=pending",) * 3)
+    fw.out.clear()
+    mode = demo_console.wait_mode(Console(fw, time_scale=400.0), 5.0)
+    assert mode.status == "ok"
+    assert slept == [demo_console.MODE_POLL_S] * 3

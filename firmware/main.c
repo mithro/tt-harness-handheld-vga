@@ -15,6 +15,7 @@
 #include "demo_json.h"        // generated: the build's demo.json, byte for byte
 #include "demo_parse.h"
 #include "firmware_config.h"  // generated: project name, shuttle, framebuffer probes
+#include "firmware_limits.h"  // generated: CONSOLE_COMMAND_MAX, ATSPEED_MARGIN_MS, ...
 #include "hal_litex.h"
 #include "runner.h"
 #include "text.h"
@@ -25,8 +26,6 @@
 #define SEVENSEG_ERROR_PATTERN 0x79
 #define STATUS_SETTLE_MS 50  // a slot_status change must hold this long to be reported
 #define FB_PROBE_MS 20       // the period of `fb` lines, when probes are configured
-#define CMD_MAX 40           // a console command's bytes, with room for its NUL
-#define ATSPEED_MARGIN_MS 100  // how long an at-speed check may take beyond its N clocks
 #define FB_FRAME_WAIT_MS 200   // how long `fb` waits at most for two frame ends
 
 void isr(void);
@@ -273,9 +272,9 @@ static void report_probes(uint32_t now) {
 // `ok` or `error msg=...`; nothing else is printed in between, because the main loop (the
 // runner, the reports) waits while a command runs.
 
-static char cmd_buf[CMD_MAX];
+static char cmd_buf[CONSOLE_COMMAND_MAX + 1];
 static uint32_t cmd_len;
-static uint8_t cmd_over;  // the line was longer than CMD_MAX - 1 bytes
+static uint8_t cmd_over;  // the line was longer than CONSOLE_COMMAND_MAX bytes
 static uint8_t cmd_bad;   // the line had a byte that is not printable ASCII
 
 // A press in progress: the buttons and emulator state before it, and the release time.
@@ -364,59 +363,113 @@ static void state_line(uint32_t t_ms, const char *field, uint32_t value, int hex
     console_text(t);
 }
 
-// After an at-speed check or abort the design's state is the stimulus', not the runner's:
-// a reset pulse as long as the runner's (RUNNER_RESET_MS), then rst_n back to what it was.
-static uint32_t reset_pulse(void) {
-    uint32_t level = slot_rst_n_read();
-    slot_rst_n_write(0);
-    uint32_t t0 = clock_ms();
-    while (clock_ms() - t0 <= RUNNER_RESET_MS) console_poll();
-    slot_rst_n_write(level);
-    return level;
+// ---- the boot at-speed check (docs/registers.md, "The boot at-speed check") ------------
+//
+// The reference starts from the design's power-up state, so the at-speed check runs once,
+// from the first release of reset after configuration, before the runner selects the
+// project: the clock is started, reset is released and the check is started at once (its
+// own reset comes a few dozen project clocks later, within the design's first line), the
+// CRC is stored, and the slot goes back to its power-up state for the runner. `atspeed N`
+// reports the stored result; another check needs a new configuration.
+
+static uint32_t boot_n;    // info_atspeed_clocks
+static uint32_t boot_crc;  // valid when boot_why is 0
+static const char *boot_why = "no at-speed check: demo.json was refused";
+
+#define CLOCK_START_MS 100  // the project clock must run this soon after it is enabled
+
+static void boot_report(uint32_t now) {
+    struct text *t = line();
+    text_str(t, "atspeed t_ms=");
+    text_u32(t, now);
+    text_str(t, " clocks=");
+    text_u32(t, boot_n);
+    if (boot_why) {
+        text_str(t, " status=not_run");
+    } else {
+        text_str(t, " status=ok crc=0x");
+        text_hex(t, boot_crc, 8);
+    }
+    console_text(t);
+    if (boot_why) {
+        uint32_t n = 0;
+        while (boot_why[n]) n++;
+        console_error_msg(console_write, boot_why, n);
+    }
 }
 
-static void cmd_atspeed(const char *arg) {
-    uint32_t n;
-    if (!parse_dec(&arg, '\0', 0xffffffffu, &n)) {
-        reply_error("usage: atspeed N, N project clocks, 1 to 4294967295");
+static void boot_atspeed(void) {
+    boot_n = info_atspeed_clocks_read();
+    if (clock_hz_requested == 0) {
+        boot_why = "no at-speed check: the project clock is stopped (clock_hz 0)";
+        boot_report(clock_ms());
         return;
     }
-    if (held) {
-        reply_error(held_off);
+    uint64_t limit64 = (uint64_t)boot_n * 1000u / clock_hz_requested + ATSPEED_MARGIN_MS;
+    if (boot_n == 0 || limit64 > DEMO_MAX_MS) {
+        boot_why = "no at-speed check: its time limit does not fit the firmware's clock";
+        boot_report(clock_ms());
         return;
     }
-    if (!(slot_status_read() & 2)) {
-        reply_error("the project clock is not running");
-        return;
+    uint32_t limit = (uint32_t)limit64;
+    slot_clock_enable_write(1);
+    uint32_t t0 = clock_ms();
+    while (!(slot_status_read() & 2)) {
+        console_poll();
+        if (clock_ms() - t0 > CLOCK_START_MS) {
+            slot_clock_enable_write(0);
+            boot_why = "no at-speed check: the project clock did not start within 100 ms";
+            boot_report(clock_ms());
+            return;
+        }
     }
-    uint32_t limit = (uint32_t)((uint64_t)n * 1000u / clock_hz_requested) + ATSPEED_MARGIN_MS;
-    uint32_t start = clock_ms();
-    atspeed_clocks_write(n);
+    boot_why = 0;
+    slot_rst_n_write(1);  // the first release of reset after configuration
+    atspeed_clocks_write(boot_n);
     atspeed_control_write(1u << CSR_ATSPEED_CONTROL_START_OFFSET);
+    uint32_t start = clock_ms();
     while (!(atspeed_status_read() & (1u << CSR_ATSPEED_STATUS_DONE_OFFSET))) {
         console_poll();
         if (clock_ms() - start > limit) {
             atspeed_control_write(1u << CSR_ATSPEED_CONTROL_ABORT_OFFSET);
-            uint32_t level = reset_pulse();
-            struct text *t = line();
-            text_str(t, "the at-speed check did not finish within ");
-            text_u32(t, limit);
-            text_str(t, " ms");
-            reply_error(t->buf);
-            state_line(clock_ms(), "rst_n", level, 0, "atspeed");
-            return;
+            boot_why = "no at-speed check: it did not finish in its time limit";
+            break;
         }
     }
-    uint32_t crc = atspeed_crc_read();
-    uint32_t level = reset_pulse();
+    if (!boot_why) boot_crc = atspeed_crc_read();
+    // the power-up state again: in reset, clock stopped
+    slot_rst_n_write(0);
+    slot_clock_enable_write(0);
+    boot_report(clock_ms());
+}
+
+static void cmd_atspeed(const char *arg) {
+    uint32_t n;
+    if (!parse_dec(&arg, '\0', DEMO_MAX_U32, &n)) {
+        reply_error("usage: atspeed N, N project clocks, 1 to 4294967295");
+        return;
+    }
+    if (boot_why) {
+        reply_error(boot_why);
+        return;
+    }
+    if (n != boot_n) {
+        struct text *t = line();
+        text_str(t, "the boot at-speed check ran ");
+        text_u32(t, boot_n);
+        text_str(t, " clocks, not ");
+        text_u32(t, n);
+        text_str(t, "; another N needs another build");
+        reply_error(t->buf);
+        return;
+    }
     struct text *t = line();
     text_str(t, "atspeed clocks=");
-    text_u32(t, n);
+    text_u32(t, boot_n);
     text_str(t, " crc=0x");
-    text_hex(t, crc, 8);
+    text_hex(t, boot_crc, 8);
     console_text(t);
     reply_ok();
-    state_line(clock_ms(), "rst_n", level, 0, "atspeed");
 }
 
 static void cmd_mode(uint32_t now) {
@@ -482,7 +535,7 @@ static void cmd_state(uint32_t now) {
 static void cmd_press(const char *args, uint32_t now) {
     uint32_t word, ms;
     if (!parse_hex24(&args, ' ', &word) || *args++ != ' ' ||
-        !parse_dec(&args, '\0', 0x7fffffffu, &ms)) {
+        !parse_dec(&args, '\0', DEMO_MAX_MS, &ms)) {
         reply_error("usage: press 0xWWWWWW MS, the 24-bit gamepad word and 1 to 2147483647 ms");
         return;
     }
@@ -597,7 +650,11 @@ static void run_command(uint32_t now) {
     console_write("\n", 1);
     const char *c = cmd_buf, *arg;
     if (cmd_over) {
-        reply_error("a command is at most 39 bytes");
+        struct text *t = line();
+        text_str(t, "a command is at most ");
+        text_u32(t, CONSOLE_COMMAND_MAX);
+        text_str(t, " bytes");
+        reply_error(t->buf);
     } else if (cmd_bad) {
         reply_error("a command is printable ASCII");
     } else if (word_is(c, "atspeed", &arg) && arg) {
@@ -635,7 +692,7 @@ static void console_commands(uint32_t now) {
             cmd_bad = 1;
             ch = '?';  // the echo stays printable
         }
-        if (cmd_len < CMD_MAX - 1) {
+        if (cmd_len < CONSOLE_COMMAND_MAX) {
             cmd_buf[cmd_len++] = ch;
         } else {
             cmd_over = 1;
@@ -691,6 +748,7 @@ int main(void) {
     text_str(t, " steps=");
     text_u32(t, demo.step_count);
     console_text(t);
+    boot_atspeed();  // before the runner: the reference starts from the power-up state
 
     runner_init(&runner, &demo, &hal_litex);
     uint32_t now = clock_ms();

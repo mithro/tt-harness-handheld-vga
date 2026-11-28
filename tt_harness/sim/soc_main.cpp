@@ -5,7 +5,10 @@
 //     Vtop --sys-hz S --project-hz P --baud B --max-cycles M --uart-fd F --uart-in-fd G
 //
 // Drives two unrelated clocks: sys_clk at S Hz and project_clk at P Hz (P = 0: the
-// project clock never toggles, as with clock_hz 0). Edges are scheduled on an exact
+// project clock never toggles, as with clock_hz 0). project_clk is gated by the SoC's
+// project_clk_enable output (the slot's registered clock_enable) as the hardware's clock
+// gate does it: a rising edge due while the enable is 0 is skipped and the clock stays low,
+// a falling edge always happens, so the clock stops and starts on whole cycles. Edges are scheduled on an exact
 // picosecond grid, edge k of a clock at floor(k * 1e12 / (2 f)), so the long-run rate is
 // exact. sys_rst is held high for the first 16 system cycles. The UART line serial_tx
 // is decoded as 8N1 at B baud, sampled in the middle of each bit in system cycles, and
@@ -207,7 +210,7 @@ int main(int argc, char** argv) {
             sys_k++;
         }
         if (t_proj == now) {
-            top->project_clk = !top->project_clk;
+            if (top->project_clk || top->project_clk_enable) top->project_clk = !top->project_clk;
             proj_k++;
         }
         context->time(now);

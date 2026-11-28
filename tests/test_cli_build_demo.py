@@ -15,6 +15,7 @@ from tt_harness.demo.validate import DemoError
 
 ID = "tt07/tt_um_tinytapeout_dvd_screensaver"
 MANIFEST = Path(__file__).resolve().parent / "data" / "manifest"
+REFERENCE_CLOCKS = 6_000_000  # N of the boot at-speed check comes from the reference
 DEMO = (
     Path(__file__).resolve().parent / "data" / "demo_build" / "tt07-dvd-screensaver-25175000.json"
 )
@@ -28,8 +29,12 @@ def env(tmp_path, monkeypatch):
     def fake_fetch(project, cache, videos_repo=None):
         return fetch.Sources(project=project, root=tmp_path, files=(), needs_sv=False)
 
-    def fake_build(project_id, demo_json, board, toolchain, out_dir, *, jobs, sources):
-        state.calls.append((project_id, Path(demo_json), board, toolchain, out_dir, jobs))
+    def fake_build(
+        project_id, demo_json, board, toolchain, out_dir, *, atspeed_clocks, jobs, sources
+    ):
+        state.calls.append(
+            (project_id, Path(demo_json), board, toolchain, out_dir, jobs, atspeed_clocks)
+        )
         if state.error is not None:
             raise state.error
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -45,8 +50,15 @@ def env(tmp_path, monkeypatch):
             limitations=("a limitation",),
         )
 
+    def fake_reference(ref_dir, project_id):
+        state.reference_ids.append(project_id)
+        return SimpleNamespace(clocks=REFERENCE_CLOCKS)
+
+    state.reference_ids = []
     monkeypatch.setattr(cli.fetch, "fetch", fake_fetch)
     monkeypatch.setattr(cli.demo_build, "build", fake_build)
+    monkeypatch.setattr(cli.verdict, "load_reference", fake_reference)
+    monkeypatch.setattr(cli.verdict, "check_matches", lambda ref, project, reset: None)
     return state
 
 
@@ -74,7 +86,8 @@ def test_the_arguments_reach_the_build_and_the_bitstream_is_printed(env, capsys)
         "4",
     )
     assert code == 0, err
-    assert env.calls == [(ID, DEMO, "arty", "vivado", out_dir, 4)]
+    assert env.calls == [(ID, DEMO, "arty", "vivado", out_dir, 4, REFERENCE_CLOCKS)]
+    assert env.reference_ids == [ID]
     assert out.strip() == str(out_dir / "arty_demo.bit")
     assert "project:" in err and "met" in err
     assert "limitation: a limitation" in err

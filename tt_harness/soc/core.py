@@ -558,7 +558,12 @@ class AtSpeedCSR(LiteXModule, AutoCSR):
 
 class InfoCSR(LiteXModule, AutoCSR):
     def __init__(
-        self, clock_hz: int, achieved: tuple[int, int], fb_size: tuple[int, int], pmods: int
+        self,
+        clock_hz: int,
+        achieved: tuple[int, int],
+        fb_size: tuple[int, int],
+        pmods: int,
+        atspeed_clocks: int,
     ) -> None:
         num, den = achieved
         self._clock_hz = CSRStatus(
@@ -585,7 +590,13 @@ class InfoCSR(LiteXModule, AutoCSR):
             ],
             description="The project's declared Pmods.",
         )
+        self._atspeed_clocks = CSRStatus(
+            32,
+            reset=atspeed_clocks,
+            description="N of the boot at-speed check: the reference's clock count.",
+        )
         for csr in (
+            self._atspeed_clocks,
             self._clock_hz,
             self._clock_hz_num,
             self._clock_hz_den,
@@ -609,6 +620,9 @@ class HarnessSoC(SoCCore):
     provide `serial`, and the caller adds the CRG (`sys` domain). `project_name` is the
     manifest id `<shuttle>/<macro>`. `pmods`: the project's declared Pmods (`PMODS`).
     `reference_ui_in`: the reference stimulus' fixed `ui_in`, for the at-speed check.
+    `atspeed_clocks`: N of the at-speed check the firmware runs at boot, the reference's
+    `clocks` (`info_atspeed_clocks`); its time limit must fit the firmware's clock
+    (`limits.atspeed_limit_ms`).
     `cpu_type=None` is the test configuration (module docstring): no CPU, ROM, SRAM, main
     RAM or UART, only the CSR bus, which a register test drives from a simulated master.
     `sevenseg_window_log2` overrides the window chosen from the clock.
@@ -629,6 +643,7 @@ class HarnessSoC(SoCCore):
         *,
         pmods: Sequence[str],
         reference_ui_in: int,
+        atspeed_clocks: int,
         cpu_type: str | None = "vexriscv",
         sevenseg_window_log2: int | None = None,
         main_ram_size: int = MAIN_RAM_SIZE,
@@ -643,6 +658,10 @@ class HarnessSoC(SoCCore):
                 f"{slot.clock_hz} Hz"
             )
         flags = pmod_flags(pmods)
+        if entry.clock_hz:
+            limits.atspeed_limit_ms(atspeed_clocks, entry.clock_hz)  # ValueError if it cannot
+        elif type(atspeed_clocks) is not int or not 1 <= atspeed_clocks <= limits.MAX_U32:
+            raise ValueError(f"at-speed clocks must be 1..{limits.MAX_U32}, not {atspeed_clocks!r}")
         if sevenseg_window_log2 is None:
             sevenseg_window_log2 = sevenseg_window_log2_for(slot.clock_hz)
 
@@ -676,7 +695,7 @@ class HarnessSoC(SoCCore):
         self.vga = VgaCSR(core, with_readback)
         self.sevenseg = SevenSegCSR(core, sevenseg_window_log2)
         self.atspeed = AtSpeedCSR(core.atspeed)
-        self.info = InfoCSR(entry.clock_hz, achieved_clock(slot), fb_size, flags)
+        self.info = InfoCSR(entry.clock_hz, achieved_clock(slot), fb_size, flags, atspeed_clocks)
 
 
 __all__ = [

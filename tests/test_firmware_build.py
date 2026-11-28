@@ -27,7 +27,7 @@ SHIPPED = sorted((Path(__file__).parent / "data" / "demo" / "valid").glob("shipp
 
 
 def _builder(tmp_path: Path, **kw) -> firmware.FirmwareBuilder:
-    soc = sim.build_soc(_counter(), demo())
+    soc = sim.build_soc(_counter(), demo(), 1000)
     return firmware.FirmwareBuilder(
         soc, output_dir=str(tmp_path / "litex"), compile_gateware=False, build_bundle=False, **kw
     )

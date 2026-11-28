@@ -204,6 +204,7 @@ def reference_soc():
         with_readback=True,
         pmods=("tiny-vga", "gamepad"),
         reference_ui_in=0,
+        atspeed_clocks=6_000_000,
     )
     soc.finalize()
     return soc

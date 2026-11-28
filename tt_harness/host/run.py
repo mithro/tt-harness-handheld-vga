@@ -51,8 +51,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from tt_harness import demo_build, verdict
 from tt_harness.compare.recorder import frame_length, header
-from tt_harness.host import board_host
+from tt_harness.host import board_host, demo_console
 
 REMOTE_SCRIPT = Path(board_host.__file__)
 PREFIX = board_host.PREFIX
@@ -68,6 +69,7 @@ _USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 _UART = re.compile(r"/dev/serial/by-id/[A-Za-z0-9_][A-Za-z0-9_.:+-]*")
 _BITSTREAM = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.bit")
 _LOADER_ARG = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+_LISTENING = b"TTHR listening "
 _SHA_LINE = re.compile(r"^([0-9a-f]{64})\s+\*?(\S+)$")
 
 
@@ -618,3 +620,94 @@ def record(
     out.write_bytes(data)
     meta_path(out).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
     return out
+
+
+# a demo run ----------------------------------------------------------------------------------
+
+
+class _Listening:
+    """A `Transport` on a board host's relay: skips everything up to its `listening` line."""
+
+    def __init__(self, duplex: Duplex, timeout_s: float) -> None:
+        self.duplex = duplex
+        buf = bytearray()
+        deadline = time.monotonic() + timeout_s
+        while (at := buf.find(_LISTENING)) < 0 or buf.find(b"\n", at) < 0:
+            left = deadline - time.monotonic()
+            chunk = duplex.read(left) if left > 0 else b""
+            if not chunk:
+                said = bytes(buf[-300:]).decode(errors="replace")
+                raise RunError(f"the console relay did not start listening: {said!r}")
+            buf += chunk
+        end = buf.find(b"\n", at)
+        self.listening = json.loads(bytes(buf[at + len(_LISTENING) : end]))
+        self.rest = bytes(buf[end + 1 :])
+
+    def write(self, data: bytes) -> None:
+        self.duplex.write(data)
+
+    def read(self, timeout_s: float) -> bytes:
+        return self.duplex.read(timeout_s)
+
+
+def run_demo(
+    build: demo_build.DemoBuildResult,
+    board: Board,
+    reference: verdict.Reference,
+    *,
+    out_dir: Path,
+    runner: Runner | None = None,
+) -> demo_console.DemoRunResult:
+    """Load `build` on `board` and run `run_checks` over its console.
+
+    The board host's activity check first (`BoardBusy`, nothing uploaded); then a private
+    directory with `board_host.py` and the bitstream; the console relay (`board_host.py
+    console`) is started and listening before the bitstream is loaded, so the boot report is
+    not missed; the directory is removed whatever happens (which also stops the relay).
+    """
+    check_board(board)
+    bits = Path(build.bitstream).read_bytes()
+    if not _BITSTREAM.fullmatch(build.bitstream.name):
+        raise ValueError(f"bitstream file name {build.bitstream.name!r} is not plain")
+    runner = runner or SshRunner(board)
+    activity = board_activity(board, runner)
+    if activity.busy:
+        raise BoardBusy(board, activity.reasons)
+    remote = f"/home/{board.user}/tt-harness-demo-{secrets.token_hex(6)}"
+    script = f"{remote}/{REMOTE_SCRIPT.name}"
+    remote_bits = f"{remote}/{build.bitstream.name}"
+    duplex = None
+    failed = True
+    _must(runner, ["mkdir", "-m", "700", remote], f"creating {remote}")
+    try:
+        _upload(runner, {script: REMOTE_SCRIPT.read_bytes(), remote_bits: bits})
+        argv = [
+            "python3",
+            script,
+            "console",
+            "--uart",
+            board.uart,
+            "--baud",
+            str(demo_console.BAUD),
+        ]
+        duplex = runner.duplex(_checked(argv))
+        transport = _Listening(duplex, LISTEN_TIMEOUT_S)
+        _must(
+            runner,
+            ["openFPGALoader", *board.loader_args, remote_bits],
+            "loading the bitstream",
+            timeout=LOAD_TIMEOUT_S,
+        )
+        console = demo_console.Console(transport, transport.rest, time_scale=1.0)
+        result = demo_console.run_checks(console, build, reference, out_dir)
+        failed = False
+    finally:
+        if duplex is not None:
+            duplex.close()
+        try:
+            _must(runner, ["rm", "-rf", "--", remote], f"removing {remote} from the board host")
+        except RunError as e:
+            if not failed:
+                raise
+            print(f"tt-harness: warning: {e}", file=sys.stderr)
+    return result
