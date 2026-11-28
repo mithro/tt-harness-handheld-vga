@@ -236,3 +236,23 @@ def compare(rec: Recording, ref_samples: bytes, flagged: bool) -> Verdict:
     if flagged:
         return Verdict("nondeterministic", diff, f"{detail} (pre-screen flagged the design)")
     return Verdict("mismatch", diff, detail)
+
+
+def compare_crc(crc: int, ref_span: bytes, flagged: bool) -> Verdict:
+    """The at-speed check's verdict: its CRC-32 of the first N `uo_out` bytes against the CRC
+    of the reference span `ref_span` (its first N bytes).
+
+    `exact` when equal; otherwise `mismatch`, or `nondeterministic` for a design the pre-screen
+    flagged, as in `compare`. A CRC does not say where the outputs differ, so
+    `first_diff_clock` is always None. An empty span proves nothing: `inconclusive`. A check
+    that did not report a CRC is `inconclusive` too, decided by its caller.
+    """
+    if not ref_span:
+        return Verdict("inconclusive", None, "the reference span is empty")
+    want = zlib.crc32(ref_span)
+    if crc == want:
+        return Verdict("exact", None, "")
+    detail = f"CRC-32 over {len(ref_span)} clocks: board 0x{crc:08x}, reference 0x{want:08x}"
+    if flagged:
+        return Verdict("nondeterministic", None, f"{detail} (pre-screen flagged the design)")
+    return Verdict("mismatch", None, detail)
