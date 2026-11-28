@@ -118,6 +118,29 @@ Vivado's bitstream is not held to nextpnr-xilinx's divider encoding: the two enc
 odd-integer fractional divider differently
 ([`docs/results/2026-11-spike-b-project-clock.md`](results/2026-11-spike-b-project-clock.md)).
 
+#### The stopped project clock
+
+With `clock_hz` 0 the SoC has no MMCM and the slot ties the project clock net to 0
+(`assign project_clk = 1'd0;` in the generated top, which the build requires). The gates
+then run as follows.
+
+| Gate | Vivado requires | openXC7 requires |
+|---|---|---|
+| clocks | `osc` and `sys` only; no MMCME2_ADV | a `ctx.addClock` for `osc` and `sys` only; a buffer driven by an MMCM refused |
+| untimed endpoints | only those `check_timing` lists "due to constant clock" | only those on `$PACKER_VCC_NET` or `$PACKER_GND_NET` |
+| crossings | none | none |
+| project inputs | a constant, or a flip-flop with `<const0>` on `C`, not inverted | a constant, or a flip-flop with the constant bit `0` on `C`, not inverted |
+| part limits | as running | as running |
+| MMCM feedback and dividers | no MMCM in the decoded bitstream | no MMCM in the decoded bitstream |
+
+`<const0>` is Vivado's ground net; `input_gate.yosys_constant_clocks` gives a Yosys
+constant-0 clock bit the same name, so one check serves both flows. The record's
+`limitations` say that the 0.1% check and the crossing budget do not apply, and that the
+flip-flops on the constant clock are not timed. nextpnr-xilinx packs that clock as its
+constant net `$PACKER_VCC_NET` and times it at its 12 MHz default; its
+lines are skipped only in a stopped build, and written to `build.log`. The dvd_screensaver build at
+`clock_hz` 0 (2026-11-29) passed in Vivado with 21 such endpoints.
+
 The crossing rules are in [`docs/cdc-constraints.md`](cdc-constraints.md). No false path and
 no clock group is set in either flow; the constraints LiteX writes are deleted.
 

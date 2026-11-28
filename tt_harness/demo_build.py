@@ -63,8 +63,11 @@ flip-flop whose clock pin is that constant 0, not inverted: Vivado's ground net 
 on the routed design's `C` pin, and on Yosys's netlist the constant bit `0`
 (`input_gate.yosys_constant_clocks`). The part gate applies unchanged. Vivado leaves the
 flip-flops on the constant clock untimed and lists them under `check_timing`'s
-unconstrained internal endpoints "due to constant clock"; those, and no other, are allowed
-(`LIMIT_STOPPED_UNTIMED`). The bitstream gate requires that the decoded bitstream has no
+unconstrained internal endpoints "due to constant clock"; those, and no other, are allowed.
+nextpnr-xilinx packs the constant clock as one of its constant nets (`$PACKER_VCC_NET` in the
+dvd build) and times it at its default: a constant net's clock and path lines are
+skipped, and only in a stopped build (`NEXTPNR_CONSTANT_NETS`). Both are
+`LIMIT_STOPPED_UNTIMED`. The bitstream gate requires that the decoded bitstream has no
 MMCM in use.
 
 Files under `out_dir`: `build.log` (every tool's output and the gates' findings), `litex/`
@@ -161,8 +164,10 @@ LIMIT_STOPPED_BUDGET = (
     "clock_hz 0: the crossing budget does not apply (no project clock domain, no crossings)"
 )
 LIMIT_STOPPED_UNTIMED = (
-    "Vivado, clock_hz 0: the endpoints on the stopped (constant) project clock are not timed"
+    "clock_hz 0: the endpoints on the stopped (constant) project clock are not timed"
 )
+# nextpnr-xilinx's constant nets: a clock pin tied to a constant is on one of them.
+NEXTPNR_CONSTANT_NETS = ("$PACKER_VCC_NET", "$PACKER_GND_NET")
 # The stopped project clock as the gates see it: the constant 0 (`input_gate.CONST0_NET`).
 STOPPED_CLOCK_NET = input_gate.CONST0_NET
 NO_MMCM = "none (the project clock is stopped: no MMCM)"
@@ -489,8 +494,12 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
         raise TimingError("nextpnr log has no post-route timing report", log)
     report = text[routed:]
     timing: dict[str, TimingDomain] = {}
+    stopped_lines = []
     for m in NEXTPNR_FMAX.finditer(report):
         net = m["name"]
+        if PROJECT not in want and net in NEXTPNR_CONSTANT_NETS:
+            stopped_lines.append(m.group(0))  # the stopped project clock: never an edge
+            continue
         if net not in nets:
             raise TimingError(
                 f"unconstrained: clock net '{net}' was timed at nextpnr's default "
@@ -528,6 +537,10 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
                 ends.append(None)  # an I/O path
                 continue
             name = edge.partition(" ")[2].strip()
+            if PROJECT not in want and name in NEXTPNR_CONSTANT_NETS:
+                ends.append(None)  # into or out of the stopped project clock: no edge
+                stopped_lines.append(m.group(0))
+                continue
             if name not in nets:
                 raise TimingError(
                     f"unconstrained: path {m['from']} -> {m['to']} involves clock net '{name}'",
@@ -555,6 +568,8 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
     failed = sorted(k for k, d in timing.items() if not d.met)
     if failed:
         raise TimingError(f"timing not met: {', '.join(failed)}", log)
+    for line in stopped_lines:
+        _note(log, f"nextpnr: on the stopped project clock, not timed: {line.strip()}")
     return timing
 
 
@@ -1239,9 +1254,7 @@ def build(
     inputs, resources = found.input_drivers, found.resources
     limitations: list[str] = []
     if setting is None:
-        limitations += [LIMIT_STOPPED_CLOCK, LIMIT_STOPPED_BUDGET]
-        if toolchain == "vivado":
-            limitations.append(LIMIT_STOPPED_UNTIMED)
+        limitations += [LIMIT_STOPPED_CLOCK, LIMIT_STOPPED_BUDGET, LIMIT_STOPPED_UNTIMED]
     if toolchain == "openxc7":
         limitations += [
             LIMIT_NO_HOLD,
