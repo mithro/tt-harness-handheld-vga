@@ -14,6 +14,11 @@ Clock domains, the same in both flows:
 - `project`: `clock_hz` of `demo.json` from the slot's `ProjectClock` (MMCME2_ADV, then a BUFG
   for the free-running copy and a BUFGCE for the project); asynchronous to `sys`.
 
+`osc` and `sys` are related (`SYNCHRONOUS`): their paths, such as the divider's own toggle,
+are timed at the real edge spacing and must meet it, and are not crossings. `osc` may have
+no data paths of its own: Vivado starts none at the divider's output, the `sys` clock's
+source pin.
+
 The gates, each of which fails the build:
 
 1. Clocks. Every clock is constrained, at the frequency it has: `osc` 100 MHz, `sys` 50 MHz,
@@ -22,7 +27,8 @@ The gates, each of which fails the build:
    for the clock must be that setting's). A clock the tool timed at a default, a clock net
    with no known source, or (Vivado) any `check_timing` item in `build.VIVADO_CHECKS` is an
    unconstrained domain.
-2. Timing within each domain: worst setup (and, Vivado, hold) slack not negative.
+2. Timing within each domain, and between `osc` and `sys`: worst setup (and, Vivado, hold)
+   slack not negative.
 3. Crossings. Every path between two domains must start at a register marked `CDC_SOURCE`
    and end at one marked `CDC_SYNC` (`tt_harness.core.cdc`: the crossings' own registers,
    marked where they are made). Those paths are constrained as bounded data paths of one
@@ -30,7 +36,8 @@ The gates, each of which fails the build:
    -datapath_only` in Vivado, and in the open flow nextpnr's worst data-path delay of each
    clock pair checked against the same budget. No false path and no clock group is set.
    - Vivado: from the routed design, every endpoint of each ordered clock pair (its worst
-     path), and every path from an unmarked register of the source clock.
+     path), and every path from an unmarked clock pin of the source clock (pins, not cells:
+     a block RAM's two ports are on two clocks).
    - openXC7: from Yosys's netlist (the one nextpnr-xilinx reads), every sequential cell's
      data inputs are traced back through combinational cells to the registers they come
      from (`netlist_crossings`). A block RAM's ports each belong to their own clock, so the
@@ -38,8 +45,14 @@ The gates, each of which fails the build:
      distributed RAM its read would be an unmarked path from `project`.
 4. The project's inputs (`tt_harness.input_gate`): each a constant or the direct output of a
    flip-flop on the project clock (the BUFGCE output, reached from MMCME2_ADV.CLKOUT0).
-5. Feedback: the bitstream is decoded (`clock_build.decode_bitstream`) and the MMCM's CLKFBIN
-   must come from its own CLKFBOUT (`mmcm_fasm.check_feedback`).
+5. The part: LUT, FF and block RAM tiles within the XC7A35T's (`arty_demo.PART_LIMITS`,
+   `check_part`), from Vivado's routed utilisation; from Yosys's mapped cells before place
+   and route (LUT sites counted per cell, an upper bound) and nextpnr-xilinx's placed FF and
+   block RAM after. nextpnr-xilinx's chip database offers more than the part has, so a
+   design it places can still be refused.
+6. Feedback: the bitstream is decoded (`clock_build.decode_bitstream`) and the MMCM's CLKFBIN
+   must come from its own CLKFBOUT (`mmcm_fasm.check_feedback`). Only then does the
+   bitstream get its name (`release_bitstream`).
 
 `clock_hz` 0 (the clock stopped) is refused: this build has no configuration without the
 project clock yet.
@@ -810,6 +823,22 @@ _YOSYS_CELL = re.compile(
 )
 
 
+# LUT6 sites each LUTRAM and SRL primitive takes (UG474, the 7-series CLB guide).
+LUT_SITES = {
+    "RAM32X1S": 1,
+    "RAM64X1S": 1,
+    "RAM128X1S": 2,
+    "RAM256X1S": 4,
+    "RAM32X1D": 2,
+    "RAM64X1D": 2,
+    "RAM128X1D": 4,
+    "RAM32M": 4,
+    "RAM64M": 4,
+    "SRL16E": 1,
+    "SRLC32E": 1,
+}
+
+
 def yosys_resources(stat: str) -> dict[str, int]:
     """LUT, FF, RAMB36, RAMB18, LUTRAM, SRL and DSP counts from Yosys's `stat` (the last
     report in the text)."""
@@ -823,24 +852,61 @@ def yosys_resources(stat: str) -> dict[str, int]:
         "RAMB18": counts.get("RAMB18E1", 0),
         "LUTRAM": sum(n for t, n in counts.items() if _LUTRAM.match(t)),
         "SRL": counts.get("SRL16E", 0) + counts.get("SRLC32E", 0),
+        "LUT_SITES": sum(n for t, n in counts.items() if re.fullmatch(r"LUT[1-6]", t))
+        + sum(n * LUT_SITES.get(t, 0) for t, n in counts.items()),
         "DSP": counts.get("DSP48E1", 0),
     }
     return out
 
 
-def check_block_ram(resources: dict[str, float], log: Path) -> float:
-    """The block RAM tiles used (a RAMB18 is half a tile); `BuildError` over the part's
-    `arty_demo.BLOCK_RAM_TILES`."""
-    if "RAMB36" not in resources or "RAMB18" not in resources:
-        raise BuildError(f"no block RAM figures in {resources}", log)
-    tiles = resources["RAMB36"] + resources["RAMB18"] / 2
-    if tiles > arty_demo.BLOCK_RAM_TILES:
-        raise BuildError(
-            f"the design uses {tiles:g} block RAM tiles ({resources['RAMB36']:g} RAMB36 and "
-            f"{resources['RAMB18']:g} RAMB18); the part has {arty_demo.BLOCK_RAM_TILES}",
-            log,
+def check_part(used: dict[str, float], where: str, log: Path) -> float:
+    """`BuildError` if `used` (LUT, FF, RAMB36, RAMB18; LUT and FF where the tool's count is
+    comparable) is over the XC7A35T (`arty_demo.PART_LIMITS`). Returns the block RAM tiles
+    used (a RAMB18 is half a tile)."""
+    if "RAMB36" not in used or "RAMB18" not in used:
+        raise BuildError(f"{where}: no block RAM figures in {used}", log)
+    limits = arty_demo.PART_LIMITS
+    tiles = used["RAMB36"] + used["RAMB18"] / 2
+    over = [
+        f"{used[k]:g} {k} of {limits[k]}"
+        for k in ("LUT", "FF")
+        if k in used and used[k] > limits[k]
+    ]
+    if tiles > limits["BLOCK_RAM_TILES"]:
+        over.append(
+            f"{tiles:g} block RAM tiles ({used['RAMB36']:g} RAMB36 and {used['RAMB18']:g} "
+            f"RAMB18) of {limits['BLOCK_RAM_TILES']}"
         )
+    if over:
+        raise BuildError(f"{where}: over the XC7A35T: {'; '.join(over)}", log)
+    _note(
+        log, f"part use ({where}): {used}, {tiles:g} block RAM tiles of {limits['BLOCK_RAM_TILES']}"
+    )
     return tiles
+
+
+def nextpnr_part_use(resources: dict[str, int]) -> dict[str, int]:
+    """nextpnr-xilinx's placed counts the part check compares: FF and block RAM. Its LUT
+    bels (`SLICE_LUTX`) are half-LUT units, not LUT6 sites, so the LUT check is Yosys's."""
+    return {
+        "FF": resources.get("pnr:SLICE_FFX", 0),
+        "RAMB36": resources.get("pnr:RAMB36E1", 0),
+        "RAMB18": resources.get("pnr:RAMB18E1", 0),
+    }
+
+
+def yosys_part_use(resources: dict[str, int]) -> dict[str, int]:
+    return {
+        "LUT": resources["LUT_SITES"],
+        "FF": resources["FF"],
+        "RAMB36": resources["RAMB36"],
+        "RAMB18": resources["RAMB18"],
+    }
+
+
+def vivado_part_use(resources: dict[str, float]) -> dict[str, float]:
+    keys = ("LUT", "FF", "RAMB36", "RAMB18")
+    return {k: resources[k] for k in keys if k in resources}
 
 
 # The flows ------------------------------------------------------------------------------------
@@ -1056,7 +1122,7 @@ def _openxc7(job: _Job) -> FlowResult:
     netlist = json.loads(netlist_path.read_text())
     resources = yosys_resources(stat.read_text())
     _note(job.log, f"resources (yosys): {resources}")
-    check_block_ram(resources, job.log)
+    check_part(yosys_part_use(resources), "Yosys (mapped)", job.log)
     crossings = check_netlist_crossings(netlist_crossings(netlist, job.top), job.log)
     _note(job.log, f"crossings (yosys netlist): {crossings}")
     nets = _input_nets(job)
@@ -1139,7 +1205,9 @@ def _openxc7(job: _Job) -> FlowResult:
         ],
         out,
     )
-    resources.update(nextpnr_resources(text))
+    placed = nextpnr_resources(text)
+    check_part(nextpnr_part_use(placed), "nextpnr-xilinx (placed)", job.log)
+    resources.update(placed)
     return FlowResult(timing, crossings, inputs, resources)
 
 
@@ -1405,7 +1473,7 @@ def vivado_verify(out: Path, text: str, top_v: str, achieved: Fraction, log: Pat
     if not util.is_file():
         raise BuildError("Vivado wrote no utilization report", log)
     resources = vivado_resources(util.read_text())
-    check_block_ram(resources, log)
+    check_part(vivado_part_use(resources), "Vivado (routed)", log)
     return FlowResult(timing, counts, inputs, resources)
 
 

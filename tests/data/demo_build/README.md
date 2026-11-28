@@ -1,0 +1,44 @@
+# Demo build test data
+
+Inputs and saved tool output for [`tests/test_demo_build.py`](../../test_demo_build.py) and
+[`tests/test_cli_build_demo.py`](../../test_cli_build_demo.py), which test
+[`tt_harness/demo_build.py`](../../../tt_harness/demo_build.py).
+
+## demo.json fixtures
+
+Single-project files, valid by [`tt_harness/demo/validate.py`](../../../tt_harness/demo/validate.py)
+(`test_the_fixtures_are_valid_single_project_demo_json`).
+
+| File | Project | Address | `clock_hz` |
+|---|---|---|---|
+| [`tt07-dvd-screensaver-25175000.json`](tt07-dvd-screensaver-25175000.json) | `tt07/tt_um_tinytapeout_dvd_screensaver` | 130 | 25175000 |
+| [`tt08-logo-screensaver-31500000.json`](tt08-logo-screensaver-31500000.json) | `tt08/tt_um_tinytapeout_logo_screensaver` | 716 | 31500000 |
+
+Both are pool designs. No pool design runs at 31.5 MHz natively; the logo screensaver is
+run at that clock to build the second required frequency.
+
+## Yosys crossing netlists
+
+Made by [`scripts/demo_build_fixtures.py`](../../../scripts/demo_build_fixtures.py) with
+[Yosys](https://github.com/YosysHQ/yosys) `synth_xilinx`, as the openXC7 flow runs it.
+
+| File | Crossings |
+|---|---|
+| [`yosys-crossing-good.json`](yosys-crossing-good.json) | one marked `MultiBitCrossing`, its `dst` read through an alias |
+| [`yosys-crossing-bad.json`](yosys-crossing-bad.json) | the same, and a plain `project` counter read by a `sys` register |
+
+## Fragments of a real build
+
+Cut by [`scripts/demo_build_fragments.py`](../../../scripts/demo_build_fragments.py) from the
+dvd_screensaver build at 25.175 MHz (after block RAM cut (a)), one directory per toolchain.
+
+| File | Toolchain | Content |
+|---|---|---|
+| [`vivado-facts.log`](vivado-facts.log) | [Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) 2025.2 | the run's `tt-harness` lines |
+| [`vivado-check-timing.rpt`](vivado-check-timing.rpt) | Vivado 2025.2 | `check_timing -verbose`, header cut |
+| [`vivado-project-inputs.rpt`](vivado-project-inputs.rpt) | Vivado 2025.2 | the input gate's report |
+| [`vivado-utilization.rpt`](vivado-utilization.rpt) | Vivado 2025.2 | `report_utilization`, header cut |
+| [`nextpnr.log`](nextpnr.log) | [openXC7](https://github.com/openXC7) 0.8.2 | the pre-pack script's clock lines, nextpnr's timing and utilisation lines |
+| [`yosys-utilization.txt`](yosys-utilization.txt) | Yosys 0.71+77 | `stat` |
+| [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist cut to the project inputs' drivers, clock chains and clears |
+| [`dvd-top-instance.v`](dvd-top-instance.v) | LiteX | the generated top's project instance and its input nets' `assign`s |

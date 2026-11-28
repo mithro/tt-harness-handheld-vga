@@ -47,10 +47,11 @@ OSC_HZ = 100_000_000
 SYS_CLK_FREQ = 50_000_000
 FB_SIZE = (320, 240)  # a quarter of 640x480
 POR_CLOCKS = 15
-# Block RAM of the XC7A35T: 50 36 Kb tiles (each one RAMB36 or two RAMB18; DS180).
-# nextpnr-xilinx 0.8.2 offers 75 (its 'Device utilisation' for xc7a35tcsg324-1), so the build
-# checks this figure itself.
-BLOCK_RAM_TILES = 50
+# The XC7A35T's resources, the one table both flows are checked against: Vivado's
+# "Available" for xc7a35ticsg324-1L (report_utilization), as in DS180. A block RAM tile is one
+# RAMB36 or two RAMB18. nextpnr-xilinx 0.8.2's chip database for xc7a35tcsg324-1 offers more
+# (75 RAMB36: the die is shared with the XC7A50T), so placing is no proof that it fits.
+PART_LIMITS = {"LUT": 20_800, "FF": 41_600, "BLOCK_RAM_TILES": 50}
 OSC_BUFG = "osc_bufg"
 SYS_BUFG = "sys_bufg"
 CLOCK_ATTR = "tt_clock"

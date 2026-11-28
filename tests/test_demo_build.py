@@ -283,15 +283,29 @@ def test_resources_are_read_from_both_tools() -> None:
     assert yosys["RAMB36"] > 0 and yosys["LUT"] > 0 and yosys["FF"] > 0
 
 
-def test_more_block_ram_than_the_part_is_specified_with_fails() -> None:
-    # The A7-35T has 50 36 Kb blocks (a RAMB18 is half of one). nextpnr-xilinx's chip
-    # database has the die's 75, so the build checks the part's figure itself.
-    assert demo_build.arty_demo.BLOCK_RAM_TILES == 50
-    demo_build.check_block_ram({"RAMB36": 34, "RAMB18": 32}, LOG)  # exactly 50
-    with pytest.raises(BuildError, match=r"52.5 block RAM tiles.*50"):
-        demo_build.check_block_ram({"RAMB36": 34, "RAMB18": 37}, LOG)
+def test_more_than_the_part_has_fails_in_both_flows_even_when_placed() -> None:
+    # One table of the XC7A35T's limits (Vivado's "Available" for xc7a35ticsg324-1L).
+    assert demo_build.arty_demo.PART_LIMITS == {"LUT": 20_800, "FF": 41_600, "BLOCK_RAM_TILES": 50}
+    ok = {"LUT": 20_800, "FF": 41_600, "RAMB36": 34, "RAMB18": 32}  # exactly at every limit
+    assert demo_build.check_part(ok, "test", LOG) == 50
+    for key, over in (("LUT", 20_801), ("FF", 41_601), ("RAMB18", 33)):
+        with pytest.raises(
+            BuildError, match=f"over the XC7A35T: .*{key if key != 'RAMB18' else 'block RAM tiles'}"
+        ):
+            demo_build.check_part({**ok, key: over}, "test", LOG)
     with pytest.raises(BuildError, match="no block RAM figures"):
-        demo_build.check_block_ram({"LUT": 1}, LOG)
+        demo_build.check_part({"LUT": 1}, "test", LOG)
+    # The pre-cut design, which nextpnr-xilinx placed and routed (its chip database has the
+    # die's 75 RAMB36): 34 RAMB36 and 37 RAMB18 are 52.5 tiles, refused.
+    over = _text("nextpnr-over-35t.log")
+    assert "Info: Routing complete." in over
+    placed = demo_build.nextpnr_part_use(demo_build.nextpnr_resources(over))
+    assert placed == {"FF": 3685, "RAMB36": 34, "RAMB18": 37}
+    with pytest.raises(BuildError, match=r"52.5 block RAM tiles"):
+        demo_build.check_part(placed, "nextpnr-xilinx (placed)", LOG)
+    # Yosys's figure counts each LUTRAM and SRL cell's LUT sites.
+    stat = demo_build.yosys_resources(_text("yosys-utilization.txt"))
+    assert stat["LUT_SITES"] >= stat["LUT"] + stat["LUTRAM"]
 
 
 # The real builds ----------------------------------------------------------------------------
