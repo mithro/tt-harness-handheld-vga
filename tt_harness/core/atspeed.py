@@ -123,8 +123,8 @@ It is meant for a design that has been in reset since configuration (`rst_n` 0 a
   design sees `ena` 1, and `rst_n` is low at clocks 0..9.
 
 What this guarantees is "no clock with `rst_n` 1 before window clock 0", given that software
-did not release the slot before the held start (`ProjectSlot.released` says whether it ever
-did). It does not make the design's state at clock 0 the reference's. The design was clocked
+did not write the slot's `rst_n` 1 before the held start (`ProjectSlot.released` says whether
+`rst_n` was written 1 since configuration). It does not make the design's state at clock 0 the reference's. The design was clocked
 in reset, with `ena` 0, from when its clock was enabled. A register that reset does not set
 and that changes while in reset can still differ from the reference's power-up value.
 
