@@ -461,7 +461,8 @@ def _existing_build(
 
     A build matches only when its record (`build.build_record`) exists and all of these
     hold: every identity field (`build.build_identity`: project, repo, commit, patch,
-    board, toolchain, part, clocks, baud, settle, harness version) is equal; the current
+    board, toolchain, part, clocks, baud, settle, harness version, the flow sources' hash and
+    the tool versions) is equal; the current
     source files hash to the recorded `inputs` (the same files, unchanged); the bitstream
     hashes to the recorded value; and the board top generated now is byte for byte the one
     in `out_dir`. A build without a record is not reused: it is rebuilt.
@@ -477,7 +478,7 @@ def _existing_build(
     except json.JSONDecodeError as e:
         raise ValueError(f"build record {record_file} is not JSON ({e}); use --rebuild") from e
     if not isinstance(record, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004 - a bad file, reported as the CLI reports bad data
             f"build record {record_file} is not a JSON object ({type(record).__name__}); "
             "use --rebuild"
         )

@@ -22,6 +22,16 @@ REF = bytes((i * 5 + 1) & 0xFF for i in range(3000))
 MANIFEST = Path(__file__).resolve().parent / "data" / "manifest"
 BOARD_ARGS = ["--host", "ps1.fpgas.online", "--port", "10722", "--uart", UART]
 PROJECT = manifest.get(manifest.load(MANIFEST), ID)
+TOOLS = {
+    "openxc7": {"yosys": "Yosys 0.0 (fake)", "nextpnr-xilinx": "nextpnr-xilinx (fake)"},
+    "vivado": {"vivado": "vivado v2025.2 (64-bit)", "vivado_sw_build": "SW Build 0 (fake)"},
+}
+
+
+@pytest.fixture(autouse=True)
+def _fake_tool_versions(monkeypatch):
+    """The build identity's tool versions, without running the tools."""
+    monkeypatch.setattr(build, "tool_versions", lambda toolchain: TOOLS[toolchain])
 
 
 @pytest.fixture
@@ -253,6 +263,24 @@ def test_existing_build_matches_only_the_same_settings(tmp_path):
         "arty_compare.build.json",
         "arty_compare.v",
     ]
+
+
+def test_existing_build_refuses_a_changed_flow_source(tmp_path, monkeypatch):
+    project = manifest.get(manifest.load(MANIFEST), ID)
+    sources, out_dir, _ = _built(tmp_path, project)
+    assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir)
+    flow = build.flow_sha256()
+    monkeypatch.setattr(build, "flow_sha256", lambda: "0" * 64 if flow != "0" * 64 else "1" * 64)
+    assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir) is None
+
+
+def test_existing_build_refuses_another_tool_version(tmp_path, monkeypatch):
+    project = manifest.get(manifest.load(MANIFEST), ID)
+    sources, out_dir, _ = _built(tmp_path, project)
+    assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir)
+    newer = {**TOOLS["vivado"], "vivado": "vivado v2026.1 (64-bit)"}
+    monkeypatch.setattr(build, "tool_versions", lambda toolchain: newer)
+    assert cli._existing_build(project, sources, "arty", "vivado", 5000, 10**6, out_dir) is None
 
 
 def test_existing_build_refuses_an_edited_source(tmp_path):
