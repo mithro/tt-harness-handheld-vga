@@ -42,3 +42,28 @@ dvd_screensaver build at 25.175 MHz (after block RAM cut (a)), one directory per
 | [`yosys-utilization.txt`](yosys-utilization.txt) | Yosys 0.71+77 | `stat` |
 | [`yosys-project-inputs.json`](yosys-project-inputs.json) | Yosys 0.71+77 | the netlist cut to the project inputs' drivers, clock chains and clears |
 | [`dvd-top-instance.v`](dvd-top-instance.v) | LiteX | the generated top's project instance and its input nets' `assign`s |
+
+## A build over the XC7A35T
+
+| File | Toolchain | Content |
+|---|---|---|
+| [`nextpnr-over-35t.log`](nextpnr-over-35t.log) | [openXC7](https://github.com/openXC7) 0.8.2 | as `nextpnr.log`, from the dvd_screensaver build at 25.175 MHz before block RAM cut (a) |
+
+Cut with `scripts/demo_build_fragments.py --nextpnr-only nextpnr-over-35t.log --openxc7 DIR`.
+[nextpnr-xilinx](https://github.com/openXC7/nextpnr-xilinx) placed and routed it with 34
+RAMB36 and 37 RAMB18 (52.5 block RAM tiles, over the part's 50), so the part gate refuses it.
+
+## MMCM dividers
+
+Cut by [`scripts/demo_build_mmcm_fixtures.py`](../../../scripts/demo_build_mmcm_fixtures.py)
+from bitstreams written by openXC7 0.8.2 and decoded with `bit2fasm`.
+
+| File | Content |
+|---|---|
+| [`nextpnr-mmcm-dividers.json`](nextpnr-mmcm-dividers.json) | per setting, the non-zero divider fields of the decoded MMCM |
+| [`openxc7-dvd-mmcm.fasm`](openxc7-dvd-mmcm.fasm) | the MMCM tile's lines of the dvd_screensaver build at 25.175 MHz |
+
+The settings are the ten of [`scripts/mmcm_encoding_probe.py`](../../../scripts/mmcm_encoding_probe.py)
+(spike B, for the `xc7a100tcsg324-1`,
+[`docs/results/2026-11-spike-b-project-clock.md`](../../../docs/results/2026-11-spike-b-project-clock.md))
+and the two demo builds (DIVCLK 1, MULT 9, DIV 35.75; DIVCLK 8, MULT 63, DIV 25).

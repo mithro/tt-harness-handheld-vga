@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cut the demo build's saved report fragments from two real build directories.
+"""Cut the demo build's saved report fragments from real build directories.
 
-    uv run python scripts/demo_build_fragments.py VIVADO_OUT OPENXC7_OUT
+    uv run python scripts/demo_build_fragments.py [--prefix P] [--vivado DIR] [--openxc7 DIR]
+    uv run python scripts/demo_build_fragments.py --nextpnr-only NAME --openxc7 DIR
 
-Both are `tt_harness.demo_build.build` output directories of the same design (the tests'
-is dvd_screensaver at 25.175 MHz). Writes, under `tests/data/demo_build/`:
+Each DIR is a `tt_harness.demo_build.build` output directory (the tests' are dvd_screensaver
+at 25.175 MHz with no prefix, and at `clock_hz` 0 with `stopped-`). Writes, under
+`tests/data/demo_build/`, each name with the prefix P:
 
 - `vivado-facts.log`: the `tt-harness` lines of the Vivado run (`VIVADO_FACTS`);
 - `vivado-check-timing.rpt`, `vivado-project-inputs.rpt`, `vivado-utilization.rpt`: the
@@ -19,11 +21,15 @@ is dvd_screensaver at 25.175 MHz). Writes, under `tests/data/demo_build/`:
 - `dvd-top-instance.v`: the generated top's project instance and the `assign`s of its input
   nets.
 
+With `--nextpnr-only NAME`, only `nextpnr.log`'s lines are written, to NAME (how
+`nextpnr-over-35t.log` was cut, from the dvd build before the block RAM cut).
+
 Local paths are not in any of them except the Vivado reports' headers, which are cut.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -152,25 +158,57 @@ def _instance(top_v: str, nets: dict[str, str]) -> str:
     )
 
 
-def main() -> int:
-    vivado, openxc7 = (Path(a) for a in sys.argv[1:3])
-    OUT.mkdir(parents=True, exist_ok=True)
-    vlog = (vivado / "build.log").read_text().splitlines()
-    (OUT / "vivado-facts.log").write_text("\n".join(ln for ln in vlog if FACT.match(ln)) + "\n")
-    for name in ("check_timing.rpt", "project-inputs.rpt", "utilization.rpt"):
-        target = OUT / f"vivado-{name.replace('_', '-')}"
-        text = (vivado / name).read_text()
-        target.write_text(_report(vivado / name) if text.startswith("Copyright") else text)
+def _nextpnr(openxc7: Path) -> str:
     olog = (openxc7 / "build.log").read_text().splitlines()
-    (OUT / "nextpnr.log").write_text("\n".join(ln for ln in olog if NEXTPNR.match(ln)) + "\n")
-    (OUT / "yosys-utilization.txt").write_text((openxc7 / "utilization-yosys.txt").read_text())
-    top_v = (openxc7 / "litex" / "gateware" / f"{arty_demo.TOP}.v").read_text()
-    nets = input_gate.input_nets(top_v, PROJECT_INSTANCE)
-    netlist = json.loads((openxc7 / f"{arty_demo.TOP}.json").read_text())
-    slim = _slim_netlist(netlist, nets)
-    (OUT / "yosys-project-inputs.json").write_text(_one_line_per_entry(slim))
-    (OUT / "dvd-top-instance.v").write_text(_instance(top_v, nets))
-    for path in sorted(OUT.iterdir()):
+    return "\n".join(ln for ln in olog if NEXTPNR.match(ln)) + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prefix", default="")
+    ap.add_argument("--vivado", type=Path)
+    ap.add_argument("--openxc7", type=Path)
+    ap.add_argument("--nextpnr-only")
+    args = ap.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    written = []
+    if args.nextpnr_only:
+        (OUT / args.nextpnr_only).write_text(_nextpnr(args.openxc7))
+        written.append(OUT / args.nextpnr_only)
+        args.vivado = args.openxc7 = None
+    pre = args.prefix
+    if args.vivado:
+        vivado = args.vivado
+        vlog = (vivado / "build.log").read_text().splitlines()
+        facts = "\n".join(ln for ln in vlog if FACT.match(ln)) + "\n"
+        (OUT / f"{pre}vivado-facts.log").write_text(facts)
+        written.append(OUT / f"{pre}vivado-facts.log")
+        for name in ("check_timing.rpt", "project-inputs.rpt", "utilization.rpt"):
+            target = OUT / f"{pre}vivado-{name.replace('_', '-')}"
+            text = (vivado / name).read_text()
+            target.write_text(_report(vivado / name) if text.startswith("Copyright") else text)
+            written.append(target)
+    if args.openxc7:
+        openxc7 = args.openxc7
+        (OUT / f"{pre}nextpnr.log").write_text(_nextpnr(openxc7))
+        stat = (openxc7 / "utilization-yosys.txt").read_text()
+        (OUT / f"{pre}yosys-utilization.txt").write_text(stat)
+        top_v = (openxc7 / "litex" / "gateware" / f"{arty_demo.TOP}.v").read_text()
+        nets = input_gate.input_nets(top_v, PROJECT_INSTANCE)
+        netlist = json.loads((openxc7 / f"{arty_demo.TOP}.json").read_text())
+        slim = _slim_netlist(netlist, nets)
+        (OUT / f"{pre}yosys-project-inputs.json").write_text(_one_line_per_entry(slim))
+        (OUT / f"{pre}dvd-top-instance.v").write_text(_instance(top_v, nets))
+        written += [
+            OUT / f"{pre}{n}"
+            for n in (
+                "nextpnr.log",
+                "yosys-utilization.txt",
+                "yosys-project-inputs.json",
+                "dvd-top-instance.v",
+            )
+        ]
+    for path in written:
         print(f"{path.name}: {path.stat().st_size} bytes")
     return 0
 
