@@ -513,6 +513,45 @@ def yosys_driver_clocks(
     return out
 
 
+# The ground net as Vivado names it on a clock pin (TYPE GROUND); `yosys_constant_clocks`
+# gives a Yosys constant-0 clock bit the same name, so one expected net serves both reports.
+CONST0_NET = "<const0>"
+_CONSTANT_BITS = {"0": CONST0_NET, "1": "<const1>"}
+
+
+def yosys_constant_clocks(
+    netlist: dict, top: str, nets: dict[str, str]
+) -> dict[str, tuple[ClockTrace | None, ...]]:
+    """Per port and bit: for a flip-flop driver whose `C` is a constant bit, a `ClockTrace`
+    on the net `CONST0_NET` (constant 0) or `<const1>` with its polarity; None for any other
+    bit (no flip-flop, or a clock that is not a constant). For a clock that is stopped by
+    design (tied to 0), checked with `clock_offenders(..., CONST0_NET, (), None)`; a clock
+    from a buffer is None there, so it is refused."""
+    module = netlist["modules"][top]
+    driver = {}
+    for cell in module["cells"].values():
+        for port, direction in cell.get("port_directions", {}).items():
+            if direction == "output":
+                for bit in cell["connections"].get(port, []):
+                    driver[bit] = (cell["type"], port, cell)
+    out = {}
+    for port, name in nets.items():
+        net = module["netnames"].get(name)
+        traces: list[ClockTrace | None] = []
+        for bit in net["bits"] if net else []:
+            found = driver.get(bit)
+            clock_bits = found[2]["connections"].get("C", []) if found else []
+            ok = found is not None and found[0] in FLIP_FLOPS and found[1] == "Q"
+            if not ok or len(clock_bits) != 1 or clock_bits[0] not in _CONSTANT_BITS:
+                traces.append(None)
+                continue
+            traces.append(
+                ClockTrace((_CONSTANT_BITS[clock_bits[0]],), inverted=_inverted(found[2]))
+            )
+        out[port] = tuple(traces) if traces else (None,)
+    return out
+
+
 def parse_vivado_clocks(
     text: str, nets: dict[str, str]
 ) -> dict[str, tuple[ClockTrace | None, ...]]:

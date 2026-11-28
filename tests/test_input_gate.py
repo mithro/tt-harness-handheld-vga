@@ -1047,3 +1047,39 @@ def test_vivado_an_inverted_clock_pin_is_an_offender() -> None:
     bad, clock_bad = _v_judge(_v_report(rst=_line("rst_n", "pin_rst_n", "FDCE", fields)))
     assert bad == []
     assert clock_bad == ["rst_n[0]: the clock pin is inverted (IS_C_INVERTED)"]
+
+
+def test_a_flip_flop_on_a_constant_clock_is_on_const0() -> None:
+    # The fixture's flip-flops with their clock tied to 0 (a stopped clock, as the demo build's
+    # slot ties it): each is a trace on CONST0_NET, and passes the stopped-clock check.
+    case = _clock_case()
+    cells = case["modules"][CLOCK_TOP]["cells"]
+    flops = [c for c in cells.values() if c["type"] in input_gate.FLIP_FLOPS]
+    for cell in flops:
+        cell["connections"]["C"] = ["0"]
+    drivers = input_gate.yosys_drivers(case, CLOCK_TOP, CLOCK_NETS)
+    clocks = input_gate.yosys_constant_clocks(case, CLOCK_TOP, CLOCK_NETS)
+    flop_bits = [
+        t
+        for port in clocks
+        for t, k in zip(clocks[port], drivers[port])
+        if k in input_gate.FLIP_FLOPS
+    ]
+    assert flop_bits and all(t == Trace((input_gate.CONST0_NET,)) for t in flop_bits)
+    assert input_gate.clock_offenders(drivers, clocks, input_gate.CONST0_NET, **NO_WALK) == []
+    # Tied to 1, or inverted: refused; a clock from a buffer is no constant: refused.
+    flops[0]["connections"]["C"] = ["1"]
+    clocks = input_gate.yosys_constant_clocks(case, CLOCK_TOP, CLOCK_NETS)
+    assert "not <const0>" in " ".join(
+        input_gate.clock_offenders(drivers, clocks, input_gate.CONST0_NET, **NO_WALK)
+    )
+    flops[0]["connections"]["C"] = ["0"]
+    flops[0].setdefault("parameters", {})["IS_C_INVERTED"] = "1"
+    clocks = input_gate.yosys_constant_clocks(case, CLOCK_TOP, CLOCK_NETS)
+    assert "inverted" in " ".join(
+        input_gate.clock_offenders(drivers, clocks, input_gate.CONST0_NET, **NO_WALK)
+    )
+    running = input_gate.yosys_constant_clocks(_clock_case(), CLOCK_TOP, CLOCK_NETS)
+    assert "no clock net" in " ".join(
+        input_gate.clock_offenders(drivers, running, input_gate.CONST0_NET, **NO_WALK)
+    )
