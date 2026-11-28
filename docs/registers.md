@@ -265,6 +265,11 @@ while `slot_status.clock_running` is 0. After the check, or the abort, the desig
 reset pulse (`rst_n` 0, then back to its level before), reported after the last line as
 `state t_ms=... rst_n=<level> source=atspeed`.
 
+The CRC equals the reference's only for a design whose outputs after a reset do not
+depend on what it did before: the reference starts at power-up. A register that `rst_n`
+does not clear breaks this (both screensavers of the pool keep `prev_y`;
+[`tests/test_demo_console_sim.py`](../tests/test_demo_console_sim.py)).
+
 | Field | Value |
 | --- | --- |
 | `clocks` | `N` |
