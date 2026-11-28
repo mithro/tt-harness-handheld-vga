@@ -365,6 +365,70 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return worst
 
 
+# longmatch: a read-back against a longer local simulation (investigation, not a verdict) ----
+
+LONG_S = 12  # seconds of the design's time to simulate
+
+
+def long_match(project_id: str, toolchain: str, k: int, seconds: int = LONG_S) -> dict:
+    """The run's first read-back against every frame of a local Verilator simulation of
+    `seconds` of the design's time (`tt_harness.reference.simulate`, the stimulus of the
+    shared reference), whose first `clocks` must equal the shared reference's dump byte for
+    byte. The shared reference spans 6,000,000 clocks, about 14 frames; a moving picture read
+    back seconds after the release is not among them. This says whether it is a later frame
+    of the same simulation. Written to `longmatch-<toolchain>-<k>.json`."""
+    from tt_harness import reference
+
+    run_doc = json.loads((work_dir(project_id) / f"run-{toolchain}-{k}.json").read_text())
+    ref = verdict.load_reference(verdict.default_reference_dir(), project_id)
+    sources = pool.load_sources(project_id)
+    clocks = ref.clock_hz * seconds
+    out = WORK / "longsim" / project_id
+    began = time.monotonic()
+    dump = reference.simulate(sources, clocks, out)
+    samples = dump.read_bytes()
+    prefix_equal = samples[: ref.clocks] == ref.samples[: ref.clocks]
+    picture = read_png(Path(run_doc["framebuffer"]["png"]))
+    match = readback.framebuffer_match(
+        picture, samples, ref.clock_hz, run_doc["run"]["prescreen_flagged"]
+    )
+    dump.unlink()  # hundreds of megabytes; the simulation is repeatable
+    doc = {
+        "id": project_id,
+        "toolchain": toolchain,
+        "load": k,
+        "simulated_clocks": clocks,
+        "prefix_equals_shared_reference": prefix_equal,
+        "shared_reference_clocks": ref.clocks,
+        "verdict": match.verdict.kind,
+        "detail": match.verdict.detail,
+        "frame": match.frame,
+        "differing_pixels": match.differing_pixels,
+        "compared_pixels": match.compared_pixels,
+        "frames": match.reference_frames,
+        "seconds": round(time.monotonic() - began, 1),
+    }
+    _write(work_dir(project_id) / f"longmatch-{toolchain}-{k}.json", doc)
+    return doc
+
+
+def _cmd_longmatch(args: argparse.Namespace) -> int:
+    for path in sorted(WORK.glob("*/*/run-*.json")):
+        doc = json.loads(path.read_text())
+        if "framebuffer" not in doc or doc["framebuffer"]["verdict"] == "exact":
+            continue
+        pid = doc["id"]
+        if args.ids and pid not in args.ids:
+            continue
+        found = long_match(pid, doc["run"]["toolchain"], doc["run"]["load"])
+        print(
+            f"{pid} {found['toolchain']} load {found['load']}: prefix equal "
+            f"{found['prefix_equals_shared_reference']}; {found['verdict']}: {found['detail']}",
+            flush=True,
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -381,6 +445,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--toolchain", action="append", choices=demo_build.TOOLCHAINS, default=None)
     r.add_argument("ids", nargs="*", metavar="ID", help="default: every pool design")
     r.set_defaults(func=_cmd_run)
+    m = sub.add_parser(
+        "longmatch", help="match each non-exact read-back against a longer local simulation"
+    )
+    m.add_argument("ids", nargs="*", metavar="ID", help="default: every pool design")
+    m.set_defaults(func=_cmd_longmatch, toolchain=["vivado", "openxc7"])
     args = parser.parse_args(argv)
     if args.toolchain is None:
         args.toolchain = ["vivado", "openxc7"]
