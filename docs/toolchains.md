@@ -74,6 +74,45 @@ a subshell so its environment does not mix with the open-source tools:
 (source /opt/xilinx/Vivado/2025.2/settings64.sh && vivado -mode batch -source build.tcl)
 ```
 
+### The demo build
+
+```sh
+uv run tt-harness build-demo tt07/tt_um_tinytapeout_dvd_screensaver \
+    --demo tests/data/demo_build/tt07-dvd-screensaver-25175000.json \
+    --board arty --toolchain vivado    # or openxc7
+```
+
+[`tt_harness/demo_build.py`](../tt_harness/demo_build.py) builds
+[`HarnessSoC`](../tt_harness/soc/core.py) with one project for the Arty A7-35T
+([`tt_harness/boards/arty_demo.py`](../tt_harness/boards/arty_demo.py)), with the firmware and
+`demo.json` in its ROM, in either flow. The output is under
+`build/demo/<board>-<toolchain>/<shuttle>/<macro>/`; the bitstream `arty_demo.bit` is written
+only when every gate below passes.
+
+| Clock | Source | Frequency |
+|---|---|---|
+| `osc` | `clk100`, BUFG | 100 MHz |
+| `sys` | a flip-flop dividing `osc`, BUFG | 50 MHz |
+| `project` | the slot's MMCME2_ADV, BUFGCE | `clock_hz`, within 0.1% |
+
+| Gate | Vivado | openXC7 |
+|---|---|---|
+| clocks constrained | `create_clock`, `create_generated_clock`; `check_timing` | `ctx.addClock` per clock buffer (pre-pack script); any other clock net fails |
+| timing per clock | setup and hold slack | nextpnr-xilinx Fmax; no hold analysis |
+| crossings | every endpoint per clock pair, from marked to marked registers | [Yosys](https://github.com/YosysHQ/yosys) netlist walk |
+| crossing delay | `set_max_delay -datapath_only` | worst delay per clock pair |
+| project inputs | [`input_gate`](../tt_harness/input_gate.py) on the routed design | `input_gate` on the Yosys netlist |
+| part limits | routed utilisation | Yosys cells; nextpnr-xilinx placed bels |
+| MMCM feedback | decoded bitstream | decoded bitstream |
+
+The crossing rules are in [`docs/cdc-constraints.md`](cdc-constraints.md). No false path and
+no clock group is set in either flow; the constraints LiteX writes are deleted.
+
+nextpnr-xilinx 0.8.2's chip database for `xc7a35tcsg324-1` offers 75 RAMB36 and 150
+RAMB18, the die it shares with the XC7A50T; the part has 50 block RAM tiles. A design it
+places and routes can be more than the part has, so the build checks the part's own limits
+(`arty_demo.PART_LIMITS`).
+
 ## Smoke test
 
 ```sh
