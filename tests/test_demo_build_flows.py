@@ -223,3 +223,27 @@ def test_no_bitstream_is_left_when_the_record_cannot_be_written(
         _stopped_build(tmp_path, monkeypatch, toolchain, None, Calls(monkeypatch))
     assert not list((tmp_path / "out").glob("*.bit"))
     assert not demo_build.record_path(tmp_path / "out").exists()
+
+
+def test_a_record_write_that_fails_leaves_no_partial_file(tmp_path: Path) -> None:
+    # A real failure: the rename onto the record path fails (it is a directory with a file in
+    # it), after the partial file was written whole.
+    out = tmp_path / "out"
+    blocker = demo_build.record_path(out)
+    blocker.mkdir(parents=True)
+    (blocker / "keep").write_text("x")
+    with pytest.raises(OSError):
+        demo_build.write_record(out, {"a": 1})
+    assert sorted(p.name for p in out.iterdir()) == [blocker.name]
+
+
+def test_a_record_write_into_an_unwritable_directory_leaves_nothing(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    out.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            demo_build.write_record(out, {"a": 1})
+        assert list(out.iterdir()) == []
+    finally:
+        out.chmod(0o700)

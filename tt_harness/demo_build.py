@@ -1341,9 +1341,14 @@ def build(
 
 
 def write_record(out_dir: Path, record: dict) -> Path:
-    """Write `record` to `record_path(out_dir)`, whole or not at all."""
+    """Write `record` to `record_path(out_dir)`, whole or not at all: a failed write or
+    rename leaves no `.partial` file behind."""
     path = record_path(out_dir)
     partial = path.with_name(path.name + ".partial")
-    partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
-    partial.rename(path)
+    try:
+        partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        partial.rename(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     return path
