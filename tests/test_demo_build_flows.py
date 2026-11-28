@@ -6,6 +6,7 @@ decide is tested on real report fragments in `tests/test_demo_build.py`."""
 from __future__ import annotations
 
 import json
+import os
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -237,6 +238,10 @@ def test_a_record_write_that_fails_leaves_no_partial_file(tmp_path: Path) -> Non
     assert sorted(p.name for p in out.iterdir()) == [blocker.name]
 
 
+@pytest.mark.skipif(
+    os.geteuid() == 0,
+    reason="root ignores the directory's permissions, so the write would not fail",
+)
 def test_a_record_write_into_an_unwritable_directory_leaves_nothing(tmp_path: Path) -> None:
     out = tmp_path / "out"
     out.mkdir()

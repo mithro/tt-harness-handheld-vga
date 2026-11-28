@@ -275,6 +275,14 @@ def test_sim_with_clock_hz_0_nothing_waits_on_the_project_clock(tmp_path: Path) 
     out = complete(result.text)
     assert out[0].startswith("boot project=tt00/tt_um_test_counter sys_hz=50000000 clock_hz=0 ")
     assert out[1] == "demo ok projects=1 steps=0"
+    # The boot at-speed check does not run, and says why.
+    assert out[2].startswith("atspeed t_ms=")
+    assert fields(out[2]) == {
+        "t_ms": fields(out[2])["t_ms"],
+        "clocks": str(ATSPEED_CLOCKS),
+        "status": "not_run",
+    }
+    assert out[3] == "error msg=no at-speed check: the project clock is stopped (clock_hz 0)"
     states = [ln.split(" ", 2)[2] for ln in out if ln.startswith("state ")]
     assert states == [
         "entry=0 address=1 subtile=0",
