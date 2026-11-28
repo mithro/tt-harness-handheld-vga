@@ -98,11 +98,18 @@ REPORT_NAME = "project-inputs.rpt"
 _LINE = "tt-harness project input: "
 _END = "tt-harness project inputs: end"
 
+# A flip-flop's IS_C_INVERTED in the report, as Vivado reads it back: a value it leaves empty
+# (`UNSET`, on a flip-flop it inferred) is the primitive's default, 0, as `_inverted` reads an
+# absent Yosys parameter; a line with any other value cannot be read.
+UNSET = "unset"
+VIVADO_INVERSION = {"0": False, "1'b0": False, UNSET: False, "1": True, "1'b1": True}
 _CONNECTION = re.compile(r"\.(\w+)\s*\(\s*([^()\s]*)\s*\)")
 _MARK = "tt-harness project input"  # any report line with this in it must be readable
 _REPORT_LINE = re.compile(
     rf"{re.escape(_LINE)}(?P<port>\w+) net (?P<net>\S+) driver (?P<driver>\S+)"
-    r"(?: cell (?P<cell>\S+))?(?: clock (?P<clock>\S+))?(?: inverted (?P<inverted>[01]))?"
+    r"(?: cell (?P<cell>\S+))?(?: clock (?P<clock>\S+))?(?: inverted (?P<inverted>"
+    + "|".join(map(re.escape, sorted(VIVADO_INVERSION, key=len, reverse=True)))
+    + r"))?"
     r"(?: clear (?P<clear>\S+))?"
 )
 UNCONNECTED = "unconnected"
@@ -261,12 +268,13 @@ def vivado_tcl(nets: dict[str, str], report: str) -> str:
         "                set cpin [get_pins -quiet -of_objects $cell -filter {REF_PIN_NAME == C}]",
         "                set cnet [get_nets -quiet -of_objects $cpin]",
         '                if {[llength $cnet] == 1} { append extra " clock $cnet" }',
-        "                set inv [get_property -quiet IS_C_INVERTED $cell]",
-        """                if {$inv eq "1'b0" || $inv eq "0"} { append extra " inverted 0" }""",
-        # Unset (an inferred flip-flop): the primitive's default, 0, as `_inverted` reads an
-        # absent parameter; only where the cell has the property.
-        """                if {$inv eq "" && [lsearch -exact [list_property $cell] IS_C_INVERTED] >= 0} { append extra " inverted 0" }""",
-        """                if {$inv eq "1'b1" || $inv eq "1"} { append extra " inverted 1" }""",
+        # IS_C_INVERTED as Vivado reads it back, `unset` for an empty value; no field when
+        # the cell has no such property. `VIVADO_INVERSION` reads it.
+        "                if {[lsearch -exact [list_property $cell] IS_C_INVERTED] >= 0} {",
+        "                    set inv [get_property -quiet IS_C_INVERTED $cell]",
+        f'                    if {{$inv eq ""}} {{ set inv {UNSET} }}',
+        '                    append extra " inverted $inv"',
+        "                }",
         "                set clear none",
         '                if {$ref eq "FDCE" || $ref eq "FDPE"} {',
         f"                    set clear {UNCONNECTED}",
@@ -564,7 +572,7 @@ def parse_vivado_clocks(
     def trace(m: re.Match) -> ClockTrace | None:
         if not m.group("clock"):
             return None
-        inverted = None if m.group("inverted") is None else m.group("inverted") == "1"
+        inverted = VIVADO_INVERSION.get(m.group("inverted") or "")
         return ClockTrace((m.group("clock"),), inverted=inverted)
 
     found = _report_entries(text, nets)

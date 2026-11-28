@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -661,13 +662,40 @@ def test_vivado_tcl_reports_the_clock_net_of_a_flip_flop_driver() -> None:
     assert 'append extra " clock $cnet"' in tcl and 'driver $kind$extra"' in tcl
 
 
-def test_vivado_tcl_reads_an_unset_clock_inversion_as_the_default() -> None:
-    # Vivado leaves IS_C_INVERTED empty on a flip-flop it inferred (the primitive's default,
-    # 0) and sets 1'b0 on one instantiated with it, as the Yosys walk reads an absent one.
-    # Empty counts as 0 only where the cell has the property at all.
-    tcl = input_gate.vivado_tcl(NETS, "/out/project-inputs.rpt")
-    assert '$inv eq ""' in tcl
-    assert "[lsearch -exact [list_property $cell] IS_C_INVERTED] >= 0" in tcl
+def test_vivado_reads_an_unset_clock_inversion_as_the_default() -> None:
+    # Vivado's own read-back (scripts/vivado_inversion_dump.py, two routed demo builds): an
+    # inferred flip-flop's IS_C_INVERTED is empty, an instantiated one's 1'b0; the report
+    # gives each as read, and the parser takes both to be 0 (as the Yosys walk reads an
+    # absent parameter).
+    text = (DATA / "vivado-inversion.txt").read_text()
+    nets = {
+        "ui_in": "slot_pin_ui_in",
+        "uio_in": "slot_pin_uio_in",
+        "ena": "slot_pin_ena",
+        "rst_n": "slot_pin_rst_n",
+    }
+    sections = re.split(r"^# (?:running|stopped)\n", text, flags=re.MULTILINE)[1:]
+    assert len(sections) == 2
+    for section in sections:
+        raw = {
+            m.group(1): m.group(2)
+            for m in re.finditer(
+                r"^dump: net \S+ cell (\S+) ref \S+ IS_C_INVERTED \{(.*)\} listed 1$",
+                section,
+                re.MULTILINE,
+            )
+        }
+        assert set(raw.values()) == {"", "1'b0"}
+        cells = [m.group(1) for m in re.finditer(r" cell (\S+) clock ", section)]
+        assert sorted(cells) == sorted(raw)
+        clocks = input_gate.parse_vivado_clocks(section, nets)
+        flops = [t for port in ("ui_in", "ena", "rst_n") for t in clocks[port]]
+        assert len(flops) == len(raw) and all(t.inverted is False for t in flops)
+        # A value Vivado read back as 1 is inverted; one the parser does not know is refused.
+        one = section.replace("inverted 1'b0", "inverted 1'b1")
+        assert input_gate.parse_vivado_clocks(one, nets)["rst_n"][0].inverted is True
+        with pytest.raises(ValueError, match="cannot be read"):
+            input_gate.parse_vivado_clocks(section.replace("inverted 1'b0", "inverted 1'bx"), nets)
 
 
 def _chain(hops: int) -> tuple[dict, dict, dict]:
@@ -918,7 +946,7 @@ def test_vivado_a_clear_from_a_constant_is_accepted_and_the_tcl_reports_the_clea
     tcl = input_gate.vivado_tcl(V_NETS, "r.rpt")
     assert "REF_PIN_NAME == CLR || REF_PIN_NAME == PRE" in tcl
     assert 'append extra " clear $clear"' in tcl and 'append extra " cell $cell"' in tcl
-    assert "IS_C_INVERTED" in tcl and 'append extra " inverted 1"' in tcl
+    assert "IS_C_INVERTED" in tcl and 'append extra " inverted $inv"' in tcl
 
 
 @pytest.mark.parametrize(
