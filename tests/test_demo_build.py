@@ -223,7 +223,7 @@ def _fake_decode(fasm: Path):
     return decode
 
 
-def test_feedback_and_input_gates_are_run(tmp_path: Path, monkeypatch) -> None:
+def test_the_feedback_gate_deletes_a_bitstream_it_refuses(tmp_path: Path, monkeypatch) -> None:
     # Feedback: the bitstream is decoded and the MMCM's CLKFBIN checked; a bad one is
     # deleted and no arty_demo.bit is left.
     log = tmp_path / "build.log"

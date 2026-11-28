@@ -65,9 +65,7 @@ def main() -> int:
             f'-log "{work / (name + ".log")}" -source "{tcl}"'
         )
         subprocess.run(["bash", "-c", shell], cwd=work, check=True)
-        sections.append(
-            f"# {name}\n" + dump.read_text() + report.read_text()
-        )
+        sections.append(f"# {name}\n" + dump.read_text() + report.read_text())
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(
         "# Vivado's read-back of IS_C_INVERTED and the input gate's report, per routed demo\n"
