@@ -54,8 +54,18 @@ The gates, each of which fails the build:
    must come from its own CLKFBOUT (`mmcm_fasm.check_feedback`). Only then does the
    bitstream get its name (`release_bitstream`).
 
-`clock_hz` 0 (the clock stopped) is refused: this build has no configuration without the
-project clock yet.
+`clock_hz` 0 (the clock stopped): the SoC has no MMCM and the slot ties the project clock
+net to 0 (`assign project_clk = 1'd0;` in the generated top, which the build requires). The
+gates then expect the domains `osc` and `sys` only, no project clock in either tool, and no
+crossing; the 0.1% check and the crossing budget do not apply (`LIMIT_STOPPED_CLOCK`,
+`LIMIT_STOPPED_BUDGET`). The input gate requires every project input to be a constant or a
+flip-flop whose clock pin is that constant 0, not inverted: Vivado's ground net `<const0>`
+on the routed design's `C` pin, and on Yosys's netlist the constant bit `0`
+(`input_gate.yosys_constant_clocks`). The part gate applies unchanged. Vivado leaves the
+flip-flops on the constant clock untimed and lists them under `check_timing`'s
+unconstrained internal endpoints "due to constant clock"; those, and no other, are allowed
+(`LIMIT_STOPPED_UNTIMED`). The bitstream gate requires that the decoded bitstream has no
+MMCM in use.
 
 Files under `out_dir`: `build.log` (every tool's output and the gates' findings), `litex/`
 (the generated SoC: `gateware/arty_demo.v`, the memory init files, `software/` with the
@@ -101,7 +111,6 @@ from tt_harness.core.clocking import MmcmSetting
 from tt_harness.core.slot import PROJECT_INSTANCE
 from tt_harness.demo_netlist import (
     _LUTRAM,
-    DOMAINS,
     FLIP_FLOPS,
     NONE_ROLE,
     OSC,
@@ -144,6 +153,19 @@ LIMIT_ASYNC_REG = (
     "openXC7: ASYNC_REG is not passed to nextpnr-xilinx, which does not place synchroniser "
     "flops together"
 )
+LIMIT_STOPPED_CLOCK = (
+    "clock_hz 0: the 0.1% project clock check does not apply (the project clock is stopped: "
+    "no MMCM)"
+)
+LIMIT_STOPPED_BUDGET = (
+    "clock_hz 0: the crossing budget does not apply (no project clock domain, no crossings)"
+)
+LIMIT_STOPPED_UNTIMED = (
+    "Vivado, clock_hz 0: the endpoints on the stopped (constant) project clock are not timed"
+)
+# The stopped project clock as the gates see it: the constant 0 (`input_gate.CONST0_NET`).
+STOPPED_CLOCK_NET = input_gate.CONST0_NET
+NO_MMCM = "none (the project clock is stopped: no MMCM)"
 
 
 class ProjectClockError(BuildError):
@@ -176,13 +198,17 @@ class DemoBuildResult:
 
 
 def check_clock(clock_hz: int, achieved: Fraction, log: Path) -> None:
-    """`ProjectClockError` unless `achieved` is within 0.1% of `clock_hz` (which must be > 0)."""
-    if clock_hz <= 0:
-        raise ProjectClockError(
-            f"clock_hz {clock_hz}: the demo build needs a running project clock "
-            "(a stopped clock is not supported yet)",
-            log,
-        )
+    """`ProjectClockError` unless `achieved` is within 0.1% of `clock_hz`; for `clock_hz` 0
+    (stopped) unless `achieved` is 0 too, the 0.1% check not applying."""
+    if clock_hz < 0:
+        raise ProjectClockError(f"clock_hz {clock_hz} is negative", log)
+    if clock_hz == 0:
+        if achieved != 0:
+            raise ProjectClockError(
+                f"clock_hz 0 asks for a stopped clock, but the SoC makes {float(achieved):.3f} Hz",
+                log,
+            )
+        return
     error = abs(Fraction(achieved) - clock_hz) / clock_hz
     if error > CLOCK_TOLERANCE:
         raise ProjectClockError(
@@ -199,11 +225,27 @@ def budget_ns(achieved: Fraction) -> float:
 
 
 def expected_mhz(achieved: Fraction) -> dict[str, float]:
-    return {
-        OSC: arty_demo.OSC_HZ / 1e6,
-        SYS: arty_demo.SYS_CLK_FREQ / 1e6,
-        PROJECT: float(Fraction(achieved) / 10**6),
-    }
+    """Per domain the clock's frequency; with the project clock stopped (0) no `project`."""
+    out = {OSC: arty_demo.OSC_HZ / 1e6, SYS: arty_demo.SYS_CLK_FREQ / 1e6}
+    if achieved:
+        out[PROJECT] = float(Fraction(achieved) / 10**6)
+    return out
+
+
+def _budget(achieved: Fraction, log: Path) -> float:
+    """`budget_ns`, which a crossing needs: with the project clock stopped there is none."""
+    if not achieved:
+        raise TimingError("a crossing in a build with the project clock stopped", log)
+    return budget_ns(achieved)
+
+
+# `check_timing`'s list of the endpoints it leaves unconstrained because their clock is a
+# constant: with the project clock stopped, the only constant clock.
+_V_CONSTANT_ENDPOINTS = re.compile(
+    r"^ There (?:are|is) (?P<n>\d+) pins? that (?:are|is) not constrained for maximum delay "
+    r"due to constant clock\.",
+    re.MULTILINE,
+)
 
 
 # Vivado report lines written by `VIVADO_FACTS`.
@@ -229,6 +271,7 @@ _V_UNMARKED = re.compile(
 )
 _V_CROSS_END = "tt-harness cross: end"
 _V_MMCM = re.compile(r"^tt-harness mmcm: (?P<prop>\w+) (?P<value>\S+)$", re.MULTILINE)
+_V_NO_MMCM = "tt-harness mmcm: none"
 _V_PROJECT_NET = re.compile(r"^tt-harness project clock net: (?P<net>\S+)$", re.MULTILINE)
 
 
@@ -260,6 +303,12 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
     if absent:
         raise TimingError(f"Vivado: no check_timing figures for {absent}", log)
     bad = {c: checks[c] for c in VIVADO_CHECKS if checks[c]}
+    if not achieved and "unconstrained_internal_endpoints" in bad:
+        # The project clock stopped: its flip-flops are on a constant clock and untimed.
+        constant = sum(int(m["n"]) for m in _V_CONSTANT_ENDPOINTS.finditer(text))
+        if bad["unconstrained_internal_endpoints"] == constant:
+            del bad["unconstrained_internal_endpoints"]
+            _note(log, f"Vivado: {constant} endpoint(s) on the stopped project clock, untimed")
     if bad:
         raise TimingError(f"unconstrained: Vivado check_timing reports {bad}", log)
     want = {d: 1000.0 / mhz for d, mhz in expected_mhz(achieved).items()}
@@ -295,13 +344,14 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             setup_slack_ns=wns,
             hold_slack_ns=whs,
         )
-    missing = [d for d in DOMAINS if d not in clocks]
+    missing = [d for d in want if d not in clocks]
     if missing:
         raise TimingError(f"unconstrained: Vivado has no clock {missing}", log)
+    if PROJECT not in want and PROJECT in clocks:
+        raise TimingError("Vivado has a project clock, but the project clock is stopped", log)
 
     if _V_CROSS_END not in text.splitlines():
         raise TimingError("Vivado: the crossing report is incomplete (no end line)", log)
-    budget = budget_ns(achieved)
     rows, counts, worst = [], {}, {}
     synchronous: dict[str, tuple[float, float]] = {}
     for m in _V_CROSS.finditer(text):
@@ -314,6 +364,7 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
         rows.append((m["a"], m["b"], m["start"], m["srole"], m["end"], m["erole"]))
         counts[key] = counts.get(key, 0) + 1
         marked = m["srole"] == cdc.CDC_SOURCE and m["erole"] == cdc.CDC_SYNC
+        budget = _budget(achieved, log)
         if marked and abs(req - budget) > PERIOD_SLACK_NS:
             raise TimingError(
                 f"unconstrained: crossing {key} {m['start']} -> {m['end']} has requirement "
@@ -375,6 +426,18 @@ def vivado_mmcm(text: str, log: Path) -> Fraction:
     return Fraction(arty_demo.OSC_HZ) * mult / (divclk * div)
 
 
+def vivado_no_mmcm(text: str, log: Path) -> None:
+    """With the project clock stopped: the routed design has no MMCM (`tt-harness mmcm:
+    none`, and no property), and no project clock net."""
+    props, nets = vivado_mmcm_props(text), _V_PROJECT_NET.findall(text)
+    if _V_NO_MMCM not in text.splitlines() or props or nets:
+        raise ProjectClockError(
+            f"Vivado: the project clock is stopped, but the routed design has an MMCM "
+            f"({props or 'no line ' + repr(_V_NO_MMCM)}) or a project clock net ({nets})",
+            log,
+        )
+
+
 def vivado_project_net(text: str, log: Path) -> str:
     nets = _V_PROJECT_NET.findall(text)
     if len(nets) != 1:
@@ -418,7 +481,7 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
                 log,
             )
         nets[m["net"]] = domain
-    for domain in DOMAINS:
+    for domain in want:
         if domain not in nets.values():
             raise TimingError(f"unconstrained: nextpnr has no {domain} clock", log)
     routed = text.rfind(_N_ROUTED)
@@ -453,10 +516,9 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
         )
         if previous is None or (d.setup_slack_ns or 0) < (previous.setup_slack_ns or 0):
             timing[domain] = d  # the project clock has two nets: its BUFG and its BUFGCE
-    for domain in DOMAINS:
+    for domain in want:
         if domain not in timing:
             raise TimingError(f"unconstrained: clock {domain} has no timing line", log)
-    budget = budget_ns(achieved)
     worst: dict[str, float] = {}
     for m in _N_DELAY.finditer(report):
         ends = []
@@ -481,7 +543,7 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
         # A synchronous pair (`sys` made from `osc`) within one period of the faster clock;
         # a crossing within the budget.
         synchronous = {a, b} == SYNCHRONOUS
-        limit = 1000.0 / max(want[a], want[b]) if synchronous else budget
+        limit = 1000.0 / max(want[a], want[b]) if synchronous else _budget(achieved, log)
         timing[key] = TimingDomain(
             constraint_mhz=1000.0 / limit,
             achieved_mhz=None,
@@ -739,14 +801,22 @@ class BitstreamClock:
     and with `nextpnr_dividers` (openXC7) the divider fields nextpnr-xilinx writes for
     `setting` (`mmcm_fasm.nextpnr_dividers`). Vivado's dividers are checked on its read-back
     properties instead (`vivado_mmcm`): its encoding of an odd-integer fractional divider
-    differs from nextpnr-xilinx's (docs/results/2026-11-spike-b-project-clock.md)."""
+    differs from nextpnr-xilinx's (docs/results/2026-11-spike-b-project-clock.md). With
+    `setting` None (the project clock stopped) the bitstream must have no MMCM in use."""
 
-    setting: MmcmSetting
+    setting: MmcmSetting | None
     nextpnr_dividers: bool
 
 
 def gate_bitstream_clock(fasm: str, want: BitstreamClock, log: Path) -> str:
-    """The checks on the decoded bitstream; returns the feedback source."""
+    """The checks on the decoded bitstream; returns the feedback source (`NO_MMCM` for a
+    stopped clock)."""
+    if want.setting is None:
+        tiles = mmcm_fasm.mmcm_tiles(fasm)
+        if tiles:
+            raise BuildError(f"feedback: an MMCM in use ({tiles}), but the clock is stopped", log)
+        _note(log, "bitstream: no MMCM in use (the project clock is stopped)")
+        return NO_MMCM
     try:
         source = mmcm_fasm.check_feedback(fasm)
     except mmcm_fasm.FeedbackError as e:
@@ -830,23 +900,30 @@ def _openxc7(job: _Job) -> FlowResult:
     _note(job.log, f"crossings (yosys netlist): {crossings}")
     nets = _input_nets(job)
     drivers = input_gate.yosys_drivers(netlist, job.top, nets)
-    clocks = input_gate.yosys_driver_clocks(
-        netlist, job.top, nets, clock_sources=(("MMCME2_ADV", "CLKOUT0"),)
-    )
+    if job.achieved:
+        clocks = input_gate.yosys_driver_clocks(
+            netlist, job.top, nets, clock_sources=(("MMCME2_ADV", "CLKOUT0"),)
+        )
+        expected, trace, source = job.gen.project_clock_net, ("BUFGCE",), ("MMCME2_ADV", "CLKOUT0")
+    else:
+        clocks = input_gate.yosys_constant_clocks(netlist, job.top, nets)
+        expected, trace, source = STOPPED_CLOCK_NET, (), None
     inputs = gate_inputs(
         job.gen.top_v.read_text(),
         drivers,
         clocks,
-        job.gen.project_clock_net,
-        ("BUFGCE",),
-        ("MMCME2_ADV", "CLKOUT0"),
+        expected,
+        trace,
+        source,
         job.log,
         f"{job.project.id} openXC7",
     )
 
     prepack = out / "clocks.py"
     mhz = expected_mhz(job.achieved)
-    prepack.write_text(PREPACK.format(osc_mhz=mhz[OSC], sys_mhz=mhz[SYS], project_mhz=mhz[PROJECT]))
+    prepack.write_text(
+        PREPACK.format(osc_mhz=mhz[OSC], sys_mhz=mhz[SYS], project_mhz=mhz.get(PROJECT))
+    )
     chipdb = CHIPDB / f"{job.part}.bin"
     if not chipdb.is_file():
         raise FileNotFoundError(f"no nextpnr-xilinx chip database {chipdb}")
@@ -939,7 +1016,7 @@ def nextpnr_resources(text: str) -> dict[str, int]:
 def _vivado_script(job: _Job, files: list[Path], dirs: list[Path]) -> Path:
     out = job.out_dir
     constraints = out / "constraints.tcl"
-    constraints.write_text(vivado_constraints(budget_ns(job.achieved)))
+    constraints.write_text(vivado_constraints(budget_ns(job.achieved) if job.achieved else None))
 
     def braced(paths: Iterable[Path]) -> str:
         return " ".join("{" + str(p) + "}" for p in paths)
@@ -1027,13 +1104,18 @@ def vivado_verify(out: Path, text: str, top_v: str, achieved: Fraction, log: Pat
     if not check_rpt.is_file():
         raise TimingError("Vivado wrote no check_timing report", log)
     facts = text + "\n" + check_rpt.read_text()
-    routed = vivado_mmcm(facts, log)
-    if routed != achieved:
-        raise ProjectClockError(
-            f"Vivado's MMCM makes {float(routed):.3f} Hz, not the setting's "
-            f"{float(achieved):.3f} Hz",
-            log,
-        )
+    if achieved:
+        routed = vivado_mmcm(facts, log)
+        if routed != achieved:
+            raise ProjectClockError(
+                f"Vivado's MMCM makes {float(routed):.3f} Hz, not the setting's "
+                f"{float(achieved):.3f} Hz",
+                log,
+            )
+        project_net = vivado_project_net(facts, log)
+    else:
+        vivado_no_mmcm(facts, log)
+        project_net = STOPPED_CLOCK_NET
     timing, counts = parse_vivado(facts, achieved, log)
     nets = input_gate.input_nets(top_v, PROJECT_INSTANCE)
     try:
@@ -1044,21 +1126,27 @@ def vivado_verify(out: Path, text: str, top_v: str, achieved: Fraction, log: Pat
         raise InputDriverError(
             f"Vivado: cannot tell what drives the project's inputs: {e}", log
         ) from e
-    inputs = gate_inputs(
-        top_v, drivers, clocks, vivado_project_net(facts, log), (), None, log, "Vivado"
-    )
+    inputs = gate_inputs(top_v, drivers, clocks, project_net, (), None, log, "Vivado")
     util = out / "utilization.rpt"
     if not util.is_file():
         raise BuildError("Vivado wrote no utilization report", log)
     resources = vivado_resources(util.read_text())
     check_part(vivado_part_use(resources), "Vivado (routed)", log)
-    return FlowResult(timing, counts, inputs, resources, vivado_mmcm_props(facts))
+    readback = vivado_mmcm_props(facts) if achieved else {}
+    return FlowResult(timing, counts, inputs, resources, readback)
 
 
 # The build ------------------------------------------------------------------------------------
 
 _FLOWS = {"openxc7": _openxc7, "vivado": _vivado}
 _STALE_GLOBS = ("*.rpt", "*.bit", "*.fasm", "*.frames", "*.dcp", "*.build.json*", "nextpnr.log")
+
+
+def check_stopped_clock(top_v: str, net: str, log: Path) -> None:
+    """`ProjectClockError` unless the generated top ties the project clock net to 0, which is
+    how the slot stops it (and what the gates take the stopped clock to be)."""
+    if not re.search(rf"^assign {re.escape(net)} = 1'd0;$", top_v, re.MULTILINE):
+        raise ProjectClockError(f"clock_hz 0, but the generated top does not tie {net} to 0", log)
 
 
 def record_path(out_dir: Path) -> Path:
@@ -1104,7 +1192,7 @@ def build(
     if project.id != project_id:
         raise ValueError(f"sources are for {project.id}, not {project_id}")
     entry = core.demo_entry(text, project.shuttle)  # DemoError: before anything is built
-    check_clock(entry.clock_hz, Fraction(entry.clock_hz), log)  # refuses 0
+    check_clock(entry.clock_hz, Fraction(entry.clock_hz), log)
     try:
         screen = prescreen.check(sources, out_dir / "prescreen")
     except prescreen.PrescreenError as e:
@@ -1113,16 +1201,21 @@ def build(
     _note(log, f"sources read as {language}; derived clocks {screen.derived_clocks}")
 
     gen = board_mod.generate(project, text, toolchain, out_dir)
-    setting = gen.soc.core.slot.clock.setting
-    num, den = core.achieved_clock(gen.soc.core.slot)
+    slot = gen.soc.core.slot
+    setting = slot.clock.setting if slot.clock is not None else None
+    num, den = core.achieved_clock(slot)
     achieved = Fraction(num, den)
     check_clock(entry.clock_hz, achieved, log)
-    _note(
-        log,
-        f"project clock {entry.clock_hz} Hz: MMCM DIVCLK {setting.divclk} MULT {setting.mult} "
-        f"DIV {setting.div} -> {float(achieved):.6f} Hz; crossing budget "
-        f"{budget_ns(achieved):.3f} ns",
-    )
+    if setting is None:
+        check_stopped_clock(gen.top_v.read_text(), gen.project_clock_net, log)
+        _note(log, "project clock stopped (clock_hz 0): no MMCM; no crossing budget")
+    else:
+        _note(
+            log,
+            f"project clock {entry.clock_hz} Hz: MMCM DIVCLK {setting.divclk} MULT "
+            f"{setting.mult} DIV {setting.div} -> {float(achieved):.6f} Hz; crossing budget "
+            f"{budget_ns(achieved):.3f} ns",
+        )
     job = _Job(
         project=project,
         sources=sources,
@@ -1145,6 +1238,10 @@ def build(
     timing, crossings = found.timing, found.crossings
     inputs, resources = found.input_drivers, found.resources
     limitations: list[str] = []
+    if setting is None:
+        limitations += [LIMIT_STOPPED_CLOCK, LIMIT_STOPPED_BUDGET]
+        if toolchain == "vivado":
+            limitations.append(LIMIT_STOPPED_UNTIMED)
     if toolchain == "openxc7":
         limitations += [
             LIMIT_NO_HOLD,
@@ -1185,7 +1282,11 @@ def build(
         "part": job.part,
         "clock_hz": entry.clock_hz,
         "achieved_clock_hz": [achieved.numerator, achieved.denominator],
-        "mmcm": {"divclk": setting.divclk, "mult": setting.mult, "div": setting.div},
+        "mmcm": (
+            None
+            if setting is None
+            else {"divclk": setting.divclk, "mult": setting.mult, "div": setting.div}
+        ),
         # Vivado: the routed MMCM's properties as it reads them back (COMPENSATION INTERNAL
         # for the direct feedback loop; the decoded CLKFBIN source is the gate).
         "mmcm_readback": found.mmcm_readback,
