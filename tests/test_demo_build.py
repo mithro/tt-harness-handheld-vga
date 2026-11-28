@@ -142,6 +142,16 @@ def test_unconstrained_domain_fails() -> None:
     assert wrong != log
     with pytest.raises(TimingError, match="constrained at 40.0 MHz"):
         demo_build.parse_nextpnr(wrong, DVD_ACHIEVED, LOG)
+    # Every domain constrained, but one clock net the pre-pack script did not constrain:
+    # nextpnr times it at its default (12 MHz, docs/toolchains.md).
+    free = [ln for ln in log.splitlines() if "net 'project_free_clk'" in ln]
+    assert len(free) == 1
+    default = "\n".join(ln for ln in log.splitlines() if ln not in free)
+    default = re.sub(r"('project_free_clk': [\d.]+ MHz \(PASS at )[\d.]+", r"\g<1>12.00", default)
+    with pytest.raises(
+        TimingError, match="'project_free_clk' was timed at nextpnr's default 12.00"
+    ):
+        demo_build.parse_nextpnr(default, DVD_ACHIEVED, LOG)
     # No post-route report at all.
     with pytest.raises(TimingError, match="post-route"):
         demo_build.parse_nextpnr(log.replace("Info: Routing complete.", ""), DVD_ACHIEVED, LOG)
@@ -174,8 +184,10 @@ def test_clock_off_by_more_than_0_1_percent_fails(tmp_path: Path) -> None:
     demo_build.check_clock(1_000_000, Fraction(1_001_000), LOG)  # exactly 0.1%: allowed
     with pytest.raises(ProjectClockError, match="0.100%"):
         demo_build.check_clock(1_000_000, Fraction(1_001_001), LOG)
-    with pytest.raises(ProjectClockError, match="stopped clock"):
-        demo_build.check_clock(0, Fraction(0), LOG)
+    # clock_hz 0 is a stopped clock: the SoC must make none (the 0.1% check does not apply).
+    demo_build.check_clock(0, Fraction(0), LOG)
+    with pytest.raises(ProjectClockError, match="stopped clock, but the SoC makes"):
+        demo_build.check_clock(0, Fraction(1), LOG)
     # The solver refuses rather than substituting a nearby setting.
     with pytest.raises(clocking.ClockError):
         clocking.solve(100_000_000, 1_000_000)
