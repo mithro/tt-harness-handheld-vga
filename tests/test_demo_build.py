@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from tt_harness import clock_build as cb
-from tt_harness import demo_build, pool
+from tt_harness import demo_build, demo_netlist, pool
 from tt_harness.build import BuildError, InputDriverError, TimingError
 from tt_harness.core import cdc, clocking
 from tt_harness.demo import validate
@@ -91,11 +91,11 @@ def test_the_fixtures_are_valid_single_project_demo_json() -> None:
 
 def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
     # openXC7: the walk on Yosys's netlist.
-    good = demo_build.netlist_crossings(_netlist("good"), "crossing_fixture")
-    assert demo_build.check_netlist_crossings(good, LOG) == {"project->sys": 1, "sys->project": 5}
-    bad = demo_build.netlist_crossings(_netlist("bad"), "crossing_fixture")
+    good = demo_netlist.netlist_crossings(_netlist("good"), "crossing_fixture")
+    assert demo_netlist.check_netlist_crossings(good, LOG) == {"project->sys": 1, "sys->project": 5}
+    bad = demo_netlist.netlist_crossings(_netlist("bad"), "crossing_fixture")
     with pytest.raises(CrossingError, match=r"4 path\(s\) .*not a source"):
-        demo_build.check_netlist_crossings(bad, LOG)
+        demo_netlist.check_netlist_crossings(bad, LOG)
     # The same netlist with the destination's mark removed: a marked source into a plain
     # register is refused too.
     stripped = _netlist("good")
@@ -103,8 +103,8 @@ def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
         if net["attributes"].get(cdc.CDC_ATTR) == cdc.CDC_SYNC:
             net["attributes"] = {}
     with pytest.raises(CrossingError, match="not a sync"):
-        demo_build.check_netlist_crossings(
-            demo_build.netlist_crossings(stripped, "crossing_fixture"), LOG
+        demo_netlist.check_netlist_crossings(
+            demo_netlist.netlist_crossings(stripped, "crossing_fixture"), LOG
         )
 
     # Vivado: every endpoint between the clocks, and the paths from unmarked registers.

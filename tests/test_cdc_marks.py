@@ -70,7 +70,7 @@ def test_mark_refuses_an_unknown_role_and_role_of_reads_it_back() -> None:
 
 
 def test_role_of_reads_a_yosys_netlist_attribute_dict() -> None:
-    # The same parser serves the netlist walk (demo_build.netlist_crossings).
+    # The same parser serves the netlist walk (demo_netlist.netlist_crossings).
     assert cdc.role_of({cdc.CDC_ATTR: "sync ", "keep": "00000000000000000000000000000001"}) == (
         cdc.CDC_SYNC
     )

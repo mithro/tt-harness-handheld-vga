@@ -53,5 +53,5 @@ marks; neither keeps a second list of names.
     [`tests/test_demo_build.py`](../tests/test_demo_build.py) and
     [`tests/test_input_gate.py`](../tests/test_input_gate.py));
   - the cross-domain path report lists only the held buses and the synchroniser inputs
-    (`demo_build.netlist_crossings` on the Yosys netlist, and every endpoint of each clock
+    (`demo_netlist.netlist_crossings` on the Yosys netlist, and every endpoint of each clock
     pair in Vivado).
