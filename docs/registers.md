@@ -80,6 +80,7 @@ builds use it the same way. At boot it
 | `main_ram` | 32 KiB | the parsed demo |
 | `main_ram` | 32 KiB | the parser's JSON tokens |
 | `main_ram` | 32 KiB | the console ring |
+| `main_ram` | 32 KiB | the command line |
 | `sram` | 8 KiB | the stack |
 
 ### Console
@@ -223,8 +224,124 @@ no known mode) or `no_signal`. The fields present for each:
   hold still for a few reads is skipped until the next pass.
 - `fb` lines are printed every 20 ms, and only in builds given framebuffer probes
   (`sim.run(fb_probes=...)`).
+- An `fb` line starts `fb t_ms=`; the answer to the `fb` command is a binary block ("Console commands").
 - The `state` lines are the runner's writes in its order; the `gamepad` word is player 1 in
   bits 23..12 and player 2 in bits 11..0 (`0xfff` absent), as `gamepad_buttons`.
+
+### Console commands
+
+The host sends one command per line, printable ASCII, at most 39 bytes, ended by a newline (a
+carriage return is ignored). The firmware ([`main.c`](../firmware/main.c), "console
+commands") answers in order:
+
+1. the echo, `> ` and the command;
+2. the answer lines, or for `fb` the block;
+3. `ok`, or one `error msg=` line (escaped as above) for a refused command.
+
+Nothing else is printed between the echo and the last line: the runner and the reports wait
+while a command runs. The firmware's own lines come only before the echo or after the last
+line. The host side is
+[`tt_harness/host/demo_console.py`](../tt_harness/host/demo_console.py) (`Console`).
+
+| Command | Answer | Held off |
+| --- | --- | --- |
+| `atspeed N` | one `atspeed` line | refused |
+| `mode` | one `mode` line | answered |
+| `fb` | the block | answered |
+| `seg` | one `seg` line | answered |
+| `state` | one `state` line, all fields | answered |
+| `press 0xWWWWWW MS` | one `press` line | refused |
+
+"Held off" is the firmware after it refused `demo.json` (see "The error pattern"): it goes on
+answering commands, and `atspeed` and `press` get `error msg=the project is held off:
+demo.json was refused`.
+
+#### `atspeed N`
+
+`N` is decimal, 1 to 4294967295 project clocks. The firmware starts the at-speed check
+(`atspeed_clocks`, `atspeed_control.start`) and waits for `atspeed_status.done`, at most
+`N * 1000 / clock_hz + 100` ms; past that it aborts the check and answers `error`. Refused
+while `slot_status.clock_running` is 0. After the check, or the abort, the design gets a 2 ms
+reset pulse (`rst_n` 0, then back to its level before), reported after the last line as
+`state t_ms=... rst_n=<level> source=atspeed`.
+
+| Field | Value |
+| --- | --- |
+| `clocks` | `N` |
+| `crc` | `atspeed_crc`: `0x` and eight hex digits |
+
+#### `mode`
+
+The last `mode` line the firmware printed, again, with its own `t_ms`. Before the first one:
+
+| Field | Value |
+| --- | --- |
+| `t_ms` | now |
+| `status` | `pending` |
+
+#### `fb`
+
+The framebuffer as one binary block, all numbers little-endian, then `ok`:
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 4 | `TTFB` |
+| 4 | 1 | version, 1 |
+| 5 | 2 | width, `info_fb_width` |
+| 7 | 2 | height, `info_fb_height` |
+| 9 | 4 | length, width × height |
+| 13 | length | pixels, `vga_readback_data` from address 0 up |
+| 13 + length | 4 | CRC-32 (zlib's) of offsets 4 to 13 + length − 1 |
+
+With the project clock running and a signal, the firmware first waits for two changes of
+`vga_frames` (at most 200 ms, else `error`), then clears `slot_clock_enable` while it sends,
+and sets it back before `ok`. A 320 × 240 block takes about 6.7 s at 115200 baud.
+
+[`tt_harness/host/readback.py`](../tt_harness/host/readback.py) decodes the block; a block
+cut short or with a bad CRC is a `BlockError`.
+
+#### `seg`
+
+| Field | Value |
+| --- | --- |
+| `a` | `sevenseg_duty` byte 0 |
+| `b` | `sevenseg_duty` byte 1 |
+| `c` | `sevenseg_duty` byte 2 |
+| `d` | `sevenseg_duty` byte 3 |
+| `e` | `sevenseg_duty` byte 4 |
+| `f` | `sevenseg_duty` byte 5 |
+| `g` | `sevenseg_duty` byte 6 |
+| `dp` | `sevenseg_duty` byte 7 |
+| `sevenseg_error` | `sevenseg_error`, decimal |
+
+#### `state`
+
+| Field | Value |
+| --- | --- |
+| `t_ms` | now |
+| `ena` | `slot_ena` |
+| `rst_n` | `slot_rst_n` |
+| `clock_enable` | `slot_clock_enable` |
+| `ui_in` | `slot_ui_in`, decimal |
+| `gamepad_enable` | `gamepad_enable` |
+| `gamepad` | `gamepad_buttons`: `0x` and six hex digits |
+| `locked` | `slot_status.locked` |
+| `running` | `slot_status.clock_running` |
+
+#### `press 0xWWWWWW MS`
+
+`0xWWWWWW` is the 24-bit gamepad word (one to six hex digits), `MS` 1 to 2147483647. Refused
+for a project without the gamepad Pmod (`info_pmods.gamepad`). The firmware writes
+`gamepad_buttons` and sets `gamepad_enable`; at `until_ms` the main loop writes back the
+runner's last report if it has sent one, else the buttons and enable as they were, and prints
+`state t_ms=<until_ms> gamepad=0x... source=press`. A runner `gamepad` step during the press
+overwrites it.
+
+| Field | Value |
+| --- | --- |
+| `gamepad` | the word: `0x` and six hex digits |
+| `ms` | `MS` |
+| `until_ms` | the time of the release |
 
 ### The error pattern
 

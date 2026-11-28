@@ -25,6 +25,9 @@
 #define SEVENSEG_ERROR_PATTERN 0x79
 #define STATUS_SETTLE_MS 50  // a slot_status change must hold this long to be reported
 #define FB_PROBE_MS 20       // the period of `fb` lines, when probes are configured
+#define CMD_MAX 40           // a console command's bytes, with room for its NUL
+#define ATSPEED_MARGIN_MS 100  // how long an at-speed check may take beyond its N clocks
+#define FB_FRAME_WAIT_MS 200   // how long `fb` waits at most for two frame ends
 
 void isr(void);
 void isr(void) {}  // no interrupts are enabled
@@ -34,6 +37,8 @@ void litex_startup_init(void) {}
 static struct demo demo;
 static struct errors errs;
 static struct runner runner;
+static int held;  // demo.json was refused: the project is held off for good
+static void console_commands(uint32_t now);
 static char line_buf[512];
 
 static struct text *line(void) {
@@ -86,7 +91,11 @@ static void error_display(void) {
     text_str(t, " ui_in=");
     text_u32(t, slot_ui_in_read());
     console_text(t);
-    for (;;) console_poll();
+    held = 1;
+    for (;;) {
+        console_commands(clock_ms());  // seg, state, mode and fb still answer
+        console_poll();
+    }
 }
 
 // ---- clock and VGA reports --------------------------------------------------------------
@@ -162,39 +171,35 @@ static int vga_same(const struct vga_state *a, const struct vga_state *b) {
            a->timing.vsync_lines == b->timing.vsync_lines;
 }
 
-static void report_mode(uint32_t now) {
-    struct vga_state v;
-    if (!vga_read(&v)) return;  // not steady: no report this time
-    if (!(slot_status_read() & 2)) v.status |= VGA_NO_SIGNAL;  // stopped clock: stale timing
-    if (!(v.status & (VGA_LOCKED | VGA_NO_SIGNAL))) return;  // wait for a steady timing
-    if (vga_shown_valid && vga_same(&v, &vga_shown)) return;
-    vga_shown = v;
-    vga_shown_valid = 1;
-    struct text *t = line();
+static uint32_t vga_shown_ms;
+
+// The `mode` line of a measurement at time t_ms; 1 and the capture `c` for a known mode,
+// 0 for unknown, -1 for no signal.
+static int mode_text(struct text *t, const struct vga_state *vs, uint32_t t_ms,
+                     struct vga_capture *c) {
+    const struct vga_state v = *vs;
     text_str(t, "mode t_ms=");
-    text_u32(t, now);
+    text_u32(t, t_ms);
     if (v.status & VGA_NO_SIGNAL) {
         text_str(t, " status=no_signal");
-        console_text(t);
-        return;  // the capture blanks itself while no_signal
+        return -1;
     }
-    struct vga_capture c;
-    int known = vga_classify(&v.timing, info_fb_width_read(), info_fb_height_read(), &c);
+    int known = vga_classify(&v.timing, info_fb_width_read(), info_fb_height_read(), c);
     text_str(t, known ? " status=ok name=" : " status=unknown");
     if (known) {
-        text_str(t, c.name);
+        text_str(t, c->name);
         text_str(t, " refresh_hz=");
-        vga_refresh_text(t, clock_hz_requested, &v.timing, &c);
+        vga_refresh_text(t, clock_hz_requested, &v.timing, c);
         text_str(t, " divider=");
-        text_u32(t, c.divider);
+        text_u32(t, c->divider);
         text_str(t, " h_offset=");
-        text_u32(t, c.h_offset);
+        text_u32(t, c->h_offset);
         text_str(t, " v_offset=");
-        text_u32(t, c.v_offset);
+        text_u32(t, c->v_offset);
         text_str(t, " h_step=");
-        text_u32(t, c.h_step);
+        text_u32(t, c->h_step);
         text_str(t, " v_step=");
-        text_u32(t, c.v_step);
+        text_u32(t, c->v_step);
     }
     text_str(t, " clocks_per_line=");
     text_u32(t, v.timing.clocks_per_line);
@@ -208,7 +213,23 @@ static void report_mode(uint32_t now) {
     text_u32(t, v.status & VGA_HSYNC_POSITIVE);
     text_str(t, " vsync_positive=");
     text_u32(t, (v.status & VGA_VSYNC_POSITIVE) >> 1);
+    return known;
+}
+
+static void report_mode(uint32_t now) {
+    struct vga_state v;
+    if (!vga_read(&v)) return;  // not steady: no report this time
+    if (!(slot_status_read() & 2)) v.status |= VGA_NO_SIGNAL;  // stopped clock: stale timing
+    if (!(v.status & (VGA_LOCKED | VGA_NO_SIGNAL))) return;  // wait for a steady timing
+    if (vga_shown_valid && vga_same(&v, &vga_shown)) return;
+    vga_shown = v;
+    vga_shown_valid = 1;
+    vga_shown_ms = now;
+    struct text *t = line();
+    struct vga_capture c;
+    int known = mode_text(t, &v, now, &c);
     console_text(t);
+    if (known < 0) return;  // the capture blanks itself while no_signal
     if (known) {
         vga_divider_write(c.divider);
         vga_h_offset_write(c.h_offset);
@@ -244,6 +265,382 @@ static void report_probes(uint32_t now) {
     }
     console_text(t);
 #endif
+}
+
+// ---- console commands (docs/registers.md, "Console commands") ---------------------------
+//
+// A command is one line from the host. It is echoed as `> <line>`, answered, and ended by
+// `ok` or `error msg=...`; nothing else is printed in between, because the main loop (the
+// runner, the reports) waits while a command runs.
+
+static char cmd_buf[CMD_MAX];
+static uint32_t cmd_len;
+static uint8_t cmd_over;  // the line was longer than CMD_MAX - 1 bytes
+static uint8_t cmd_bad;   // the line had a byte that is not printable ASCII
+
+// A press in progress: the buttons and emulator state before it, and the release time.
+static uint8_t press_active, press_saved_enable;
+static uint32_t press_until, press_saved_buttons;
+
+// zlib's CRC-32 (reflected 0xedb88320), bit by bit: no table in the ROM. Start with
+// 0xffffffff and invert the result.
+static uint32_t crc32_update(uint32_t crc, const unsigned char *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return crc;
+}
+
+static void reply_ok(void) { console_line("ok", 2); }
+
+static void reply_error(const char *msg) {
+    uint32_t n = 0;
+    while (msg[n]) n++;
+    console_error_msg(console_write, msg, n);
+}
+
+static const char held_off[] = "the project is held off: demo.json was refused";
+
+// A decimal number 1..max, digits only, ending at `end`; *s is left at `end`.
+static int parse_dec(const char **s, char end, uint32_t max, uint32_t *out) {
+    uint64_t v = 0;
+    const char *p = *s;
+    if (*p == end) return 0;
+    for (; *p != end; p++) {
+        if (*p < '0' || *p > '9') return 0;
+        v = v * 10 + (uint32_t)(*p - '0');
+        if (v > max) return 0;
+    }
+    if (v == 0) return 0;
+    *out = (uint32_t)v;
+    *s = p;
+    return 1;
+}
+
+// `0x` and 1 to 6 hexadecimal digits (either case), ending at `end`; *s is left at `end`.
+static int parse_hex24(const char **s, char end, uint32_t *out) {
+    const char *p = *s;
+    uint32_t v = 0;
+    int n = 0;
+    if (p[0] != '0' || p[1] != 'x') return 0;
+    for (p += 2; *p != end; p++, n++) {
+        char c = *p;
+        uint32_t d;
+        if (c >= '0' && c <= '9') {
+            d = (uint32_t)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = (uint32_t)(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            d = (uint32_t)(c - 'A' + 10);
+        } else {
+            return 0;
+        }
+        if (n == 6) return 0;
+        v = v << 4 | d;
+    }
+    if (n == 0) return 0;
+    *out = v;
+    *s = p;
+    return 1;
+}
+
+static void state_line(uint32_t t_ms, const char *field, uint32_t value, int hex,
+                       const char *source) {
+    struct text *t = line();
+    text_str(t, "state t_ms=");
+    text_u32(t, t_ms);
+    text_char(t, ' ');
+    text_str(t, field);
+    text_char(t, '=');
+    if (hex) {
+        text_str(t, "0x");
+        text_hex(t, value, 6);
+    } else {
+        text_u32(t, value);
+    }
+    text_str(t, " source=");
+    text_str(t, source);
+    console_text(t);
+}
+
+// After an at-speed check or abort the design's state is the stimulus', not the runner's:
+// a reset pulse as long as the runner's (RUNNER_RESET_MS), then rst_n back to what it was.
+static uint32_t reset_pulse(void) {
+    uint32_t level = slot_rst_n_read();
+    slot_rst_n_write(0);
+    uint32_t t0 = clock_ms();
+    while (clock_ms() - t0 <= RUNNER_RESET_MS) console_poll();
+    slot_rst_n_write(level);
+    return level;
+}
+
+static void cmd_atspeed(const char *arg) {
+    uint32_t n;
+    if (!parse_dec(&arg, '\0', 0xffffffffu, &n)) {
+        reply_error("usage: atspeed N, N project clocks, 1 to 4294967295");
+        return;
+    }
+    if (held) {
+        reply_error(held_off);
+        return;
+    }
+    if (!(slot_status_read() & 2)) {
+        reply_error("the project clock is not running");
+        return;
+    }
+    uint32_t limit = (uint32_t)((uint64_t)n * 1000u / clock_hz_requested) + ATSPEED_MARGIN_MS;
+    uint32_t start = clock_ms();
+    atspeed_clocks_write(n);
+    atspeed_control_write(1u << CSR_ATSPEED_CONTROL_START_OFFSET);
+    while (!(atspeed_status_read() & (1u << CSR_ATSPEED_STATUS_DONE_OFFSET))) {
+        console_poll();
+        if (clock_ms() - start > limit) {
+            atspeed_control_write(1u << CSR_ATSPEED_CONTROL_ABORT_OFFSET);
+            uint32_t level = reset_pulse();
+            struct text *t = line();
+            text_str(t, "the at-speed check did not finish within ");
+            text_u32(t, limit);
+            text_str(t, " ms");
+            reply_error(t->buf);
+            state_line(clock_ms(), "rst_n", level, 0, "atspeed");
+            return;
+        }
+    }
+    uint32_t crc = atspeed_crc_read();
+    uint32_t level = reset_pulse();
+    struct text *t = line();
+    text_str(t, "atspeed clocks=");
+    text_u32(t, n);
+    text_str(t, " crc=0x");
+    text_hex(t, crc, 8);
+    console_text(t);
+    reply_ok();
+    state_line(clock_ms(), "rst_n", level, 0, "atspeed");
+}
+
+static void cmd_mode(uint32_t now) {
+    struct text *t = line();
+    if (vga_shown_valid) {
+        struct vga_capture c;
+        mode_text(t, &vga_shown, vga_shown_ms, &c);
+    } else {
+        text_str(t, "mode t_ms=");
+        text_u32(t, now);
+        text_str(t, " status=pending");
+    }
+    console_text(t);
+    reply_ok();
+}
+
+static void cmd_seg(void) {
+    static const char names[] = "abcdefg";
+    uint64_t duty = sevenseg_duty_read();
+    struct text *t = line();
+    text_str(t, "seg");
+    for (int i = 0; i < 8; i++) {
+        text_char(t, ' ');
+        if (i < 7) {
+            text_char(t, names[i]);
+        } else {
+            text_str(t, "dp");
+        }
+        text_char(t, '=');
+        text_u32(t, (uint32_t)(duty >> (8 * i)) & 0xffu);
+    }
+    text_str(t, " sevenseg_error=");
+    text_u32(t, sevenseg_error_read());
+    console_text(t);
+    reply_ok();
+}
+
+static void cmd_state(uint32_t now) {
+    uint32_t s = slot_status_read();
+    struct text *t = line();
+    text_str(t, "state t_ms=");
+    text_u32(t, now);
+    text_str(t, " ena=");
+    text_u32(t, slot_ena_read());
+    text_str(t, " rst_n=");
+    text_u32(t, slot_rst_n_read());
+    text_str(t, " clock_enable=");
+    text_u32(t, slot_clock_enable_read());
+    text_str(t, " ui_in=");
+    text_u32(t, slot_ui_in_read());
+    text_str(t, " gamepad_enable=");
+    text_u32(t, gamepad_enable_read());
+    text_str(t, " gamepad=0x");
+    text_hex(t, gamepad_buttons_read(), 6);
+    text_str(t, " locked=");
+    text_u32(t, s & 1);
+    text_str(t, " running=");
+    text_u32(t, s >> 1 & 1);
+    console_text(t);
+    reply_ok();
+}
+
+static void cmd_press(const char *args, uint32_t now) {
+    uint32_t word, ms;
+    if (!parse_hex24(&args, ' ', &word) || *args++ != ' ' ||
+        !parse_dec(&args, '\0', 0x7fffffffu, &ms)) {
+        reply_error("usage: press 0xWWWWWW MS, the 24-bit gamepad word and 1 to 2147483647 ms");
+        return;
+    }
+    if (held) {
+        reply_error(held_off);
+        return;
+    }
+    if (!(info_pmods_read() & (1u << CSR_INFO_PMODS_GAMEPAD_OFFSET))) {
+        reply_error("the project declares no gamepad Pmod");
+        return;
+    }
+    if (!press_active) {
+        press_saved_buttons = gamepad_buttons_read();
+        press_saved_enable = (uint8_t)gamepad_enable_read();
+    }
+    gamepad_buttons_write(word);
+    gamepad_enable_write(1);
+    press_active = 1;
+    press_until = now + ms;
+    struct text *t = line();
+    text_str(t, "press gamepad=0x");
+    text_hex(t, word, 6);
+    text_str(t, " ms=");
+    text_u32(t, ms);
+    text_str(t, " until_ms=");
+    text_u32(t, press_until);
+    console_text(t);
+    reply_ok();
+}
+
+// The end of a press: the runner's last report if it has sent one, else what was there.
+static void press_release(uint32_t now) {
+    if (!press_active || (int32_t)(now - press_until) < 0) return;
+    press_active = 0;
+    uint32_t word = runner.have_report ? runner.report : press_saved_buttons;
+    gamepad_buttons_write(word);
+    gamepad_enable_write(runner.have_report ? 1u : press_saved_enable);
+    state_line(press_until, "gamepad", word, 1, "press");
+}
+
+// The framebuffer as one block (tt_harness/host/readback.py): TTFB, version 1, width,
+// height, length (little-endian), the pixels, then the CRC-32 of everything after the
+// magic. With the picture running it first waits for two frame ends, so the buffer holds
+// the whole frame between them, and stops the project clock while it sends (about 7 s at
+// 115200 baud for 320 x 240), so the picture cannot change under the transfer.
+static void cmd_fb(void) {
+    uint32_t enable = slot_clock_enable_read();
+    int freeze = enable && (slot_status_read() & 2) && !(vga_status_read() & VGA_NO_SIGNAL);
+    if (freeze) {
+        uint32_t f = vga_frames_read(), t0 = clock_ms();
+        for (int seen = 0; seen < 2;) {
+            uint32_t g = vga_frames_read();
+            if (g != f) {
+                f = g;
+                seen++;
+            } else if (clock_ms() - t0 > FB_FRAME_WAIT_MS) {
+                reply_error("no frame ended within 200 ms");
+                return;
+            }
+            console_poll();
+        }
+        slot_clock_enable_write(0);
+    }
+    uint32_t w = info_fb_width_read(), h = info_fb_height_read(), n = w * h;
+    unsigned char chunk[32];
+    chunk[0] = 'T';
+    chunk[1] = 'T';
+    chunk[2] = 'F';
+    chunk[3] = 'B';
+    chunk[4] = 1;
+    chunk[5] = (unsigned char)w;
+    chunk[6] = (unsigned char)(w >> 8);
+    chunk[7] = (unsigned char)h;
+    chunk[8] = (unsigned char)(h >> 8);
+    for (int k = 0; k < 4; k++) chunk[9 + k] = (unsigned char)(n >> (8 * k));
+    uint32_t crc = crc32_update(0xffffffffu, chunk + 4, 9);
+    console_write((const char *)chunk, 13);
+    uint32_t fill = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        vga_readback_addr_write(i);
+        chunk[fill++] = (unsigned char)(vga_readback_data_read() & 0x3fu);
+        if (fill == sizeof chunk || i == n - 1) {
+            crc = crc32_update(crc, chunk, fill);
+            console_write((const char *)chunk, fill);
+            fill = 0;
+        }
+    }
+    crc = ~crc;
+    for (int k = 0; k < 4; k++) chunk[k] = (unsigned char)(crc >> (8 * k));
+    console_write((const char *)chunk, 4);
+    console_flush();
+    if (freeze) slot_clock_enable_write(enable);
+    reply_ok();
+}
+
+// `s` is `word`, or `word` and a space and more (then *rest is past the space).
+static int word_is(const char *s, const char *word, const char **rest) {
+    while (*word && *s == *word) s++, word++;
+    if (*word) return 0;
+    if (*s == '\0') {
+        *rest = 0;
+        return 1;
+    }
+    if (*s != ' ') return 0;
+    *rest = s + 1;
+    return 1;
+}
+
+static void run_command(uint32_t now) {
+    console_write("> ", 2);
+    console_write(cmd_buf, cmd_len);
+    console_write("\n", 1);
+    const char *c = cmd_buf, *arg;
+    if (cmd_over) {
+        reply_error("a command is at most 39 bytes");
+    } else if (cmd_bad) {
+        reply_error("a command is printable ASCII");
+    } else if (word_is(c, "atspeed", &arg) && arg) {
+        cmd_atspeed(arg);
+    } else if (word_is(c, "press", &arg) && arg) {
+        cmd_press(arg, now);
+    } else if (word_is(c, "mode", &arg) && !arg) {
+        cmd_mode(now);
+    } else if (word_is(c, "fb", &arg) && !arg) {
+        cmd_fb();
+    } else if (word_is(c, "seg", &arg) && !arg) {
+        cmd_seg();
+    } else if (word_is(c, "state", &arg) && !arg) {
+        cmd_state(now);
+    } else {
+        reply_error("unknown command; the commands: atspeed N, mode, fb, seg, state, "
+                    "press 0xWWWWWW MS");
+    }
+}
+
+static void console_commands(uint32_t now) {
+    press_release(now);
+    while (!uart_rxempty_read()) {
+        char ch = (char)uart_rxtx_read();
+        uart_ev_pending_write(1u << CSR_UART_EV_PENDING_RX_OFFSET);
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            cmd_buf[cmd_len] = '\0';
+            run_command(clock_ms());
+            cmd_len = 0;
+            cmd_over = cmd_bad = 0;
+            continue;
+        }
+        if (ch < 0x20 || ch > 0x7e) {
+            cmd_bad = 1;
+            ch = '?';  // the echo stays printable
+        }
+        if (cmd_len < CMD_MAX - 1) {
+            cmd_buf[cmd_len++] = ch;
+        } else {
+            cmd_over = 1;
+        }
+    }
 }
 
 // ---- boot -------------------------------------------------------------------------------
@@ -315,6 +712,7 @@ int main(void) {
         report_clock(now);
         report_mode(now);
         report_probes(now);
+        console_commands(now);
         console_poll();
     }
 }
