@@ -104,18 +104,24 @@ def test_what_could_not_be_inspected_is_said():
 def test_ssh_command_is_batch_mode_with_one_quoted_remote_command():
     runner = run.SshRunner(BOARD)
     argv = ["dd", "of=/home/pi/x y", "status=none; reboot", "$(id)"]
-    cmd = runner.command(argv)
+    markers = run.Markers.new()
+    cmd = runner.command(argv, markers)
     assert cmd[0] == "ssh"
     assert "BatchMode=yes" in cmd
     assert cmd[cmd.index("LogLevel=ERROR") - 1] == "-o"  # no login banner in any output
     assert any(c.startswith("ConnectTimeout=") for c in cmd)
     assert cmd[cmd.index("-p") + 1] == "10722"
     assert cmd[-2] == "pi@ps1.fpgas.online" and cmd[-3] == "--"
-    assert shlex.split(cmd[-1]) == argv  # the remote shell sees exactly these words
+    # The remote shell sees exactly these words, between this command's own markers.
+    quoted = " ".join(shlex.quote(w) for w in argv)
+    assert cmd[-1] == markers.wrap(quoted)
+    assert cmd[-1].index(markers.start.decode()) < cmd[-1].index(quoted)
+    assert cmd[-1].index(quoted) < cmd[-1].index(markers.end.decode())
+    assert run.Markers.new() != markers  # a new nonce for every command
 
 
 def test_ssh_command_leaves_host_key_checking_to_the_users_configuration():
-    text = " ".join(run.SshRunner(BOARD).command(["true"]))
+    text = " ".join(run.SshRunner(BOARD).command(["true"], run.Markers.new()))
     assert "StrictHostKeyChecking" not in text
     assert "UserKnownHostsFile" not in text
 
@@ -123,7 +129,7 @@ def test_ssh_command_leaves_host_key_checking_to_the_users_configuration():
 def test_ssh_command_with_a_known_hosts_file_only_makes_checking_stricter(tmp_path):
     known = tmp_path / "known_hosts"
     known.write_text("")
-    cmd = run.SshRunner(BOARD, known_hosts=known).command(["true"])
+    cmd = run.SshRunner(BOARD, known_hosts=known).command(["true"], run.Markers.new())
     assert f"UserKnownHostsFile={known}" in cmd
     assert "StrictHostKeyChecking=yes" in cmd
 

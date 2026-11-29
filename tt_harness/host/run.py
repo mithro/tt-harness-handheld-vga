@@ -26,6 +26,14 @@ anything is run.
 
 Host keys are checked as the user's OpenSSH configuration says; a known-hosts file given to
 `SshRunner` makes the check stricter (only keys in that file), never looser.
+
+Nothing the login prints is kept: not the banner (on PS1 it holds the shared password; ssh's
+`LogLevel=ERROR` keeps it out of ssh's own output), and not a message of the day or a shell
+start-up file's output. `SshRunner` has every remote command print a start marker of its own
+(a random nonce, new for each command) on stdout and stderr before it runs, and an end marker
+with its exit status after; only what lies between them is returned, read, logged or put in
+an error. Before a start marker (the command never ran) only ssh's own `ssh: ...` lines are
+kept.
 """
 
 from __future__ import annotations
@@ -179,8 +187,50 @@ def _marked(output: bytes, kind: str) -> dict | None:
 # OpenSSH ------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Markers:
+    """The marker lines one remote command prints around its own output."""
+
+    start: bytes
+    end: bytes  # followed by a space and the exit status on stdout
+
+    @classmethod
+    def new(cls) -> Markers:
+        nonce = secrets.token_hex(8)
+        return cls(f"TTHR-start-{nonce}".encode(), f"TTHR-end-{nonce}".encode())
+
+    def wrap(self, remote: str) -> str:
+        """`remote` (a quoted command line) for the remote shell, between the markers. The
+        end marker follows a newline of its own, which `between` removes again."""
+        start, end = self.start.decode(), self.end.decode()
+        return (
+            f"printf '%s\\n' {start}; printf '%s\\n' {start} >&2; {remote}; tthr_status=$?; "
+            f"printf '\\n%s %s\\n' {end} \"$tthr_status\"; printf '\\n%s\\n' {end} >&2; "
+            'exit "$tthr_status"'
+        )
+
+    def between(self, data: bytes) -> tuple[bytes, int | None]:
+        """What the command itself printed, and the exit status of the end marker (None when
+        it is missing). Before the start marker only ssh's own `ssh:` lines are kept."""
+        lead = self.start + b"\n"
+        at = data.find(lead)
+        if at < 0:
+            return local_ssh_lines(data), None
+        body = data[at + len(lead) :]
+        m = re.search(rb"\n" + re.escape(self.end) + rb"(?: (\d+))?\n", body)
+        if m is None:
+            return body, None
+        return body[: m.start()], int(m.group(1)) if m.group(1) else None
+
+
+def local_ssh_lines(data: bytes) -> bytes:
+    """Only ssh's own diagnostics (`ssh: connect to host ...`): never a remote line."""
+    return b"".join(ln for ln in data.splitlines(keepends=True) if ln.startswith(b"ssh: "))
+
+
 class _SshStream:
-    def __init__(self, cmd: list[str]) -> None:
+    def __init__(self, cmd: list[str], markers: Markers) -> None:
+        self._markers = markers
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
         )
@@ -190,8 +240,19 @@ class _SshStream:
         self._pump_thread.start()
 
     def _pump(self) -> None:
+        # stdout and stderr together: both carry the start marker; nothing before the first
+        # is kept but ssh's own lines, and the end markers are not the command's.
+        started = False
         for raw in self._proc.stdout:
-            self._lines.put(_text(raw).rstrip("\r\n"))
+            line = raw.rstrip(b"\r\n")
+            # What the login printed need not end with a newline: the marker ends the line.
+            if line.endswith(self._markers.start):
+                started = True
+                continue
+            if line.startswith(self._markers.end) or (not started and not line):
+                continue
+            if started or line.startswith(b"ssh: "):
+                self._lines.put(_text(line))
         self._lines.put(None)
 
     def expect(self, kind: str, timeout: float) -> dict:
@@ -243,7 +304,8 @@ class _SshDuplex:
     """`Duplex` over OpenSSH: stdin and stdout are pipes of raw bytes; stderr is kept apart
     (an OpenSSH warning must not land among the bytes) and reported when the output ends."""
 
-    def __init__(self, cmd: list[str]) -> None:
+    def __init__(self, cmd: list[str], markers: Markers) -> None:
+        self._markers = markers
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
@@ -259,13 +321,23 @@ class _SshDuplex:
 
     def _pump(self) -> None:
         fd = self._proc.stdout.fileno()
+        lead = self._markers.start + b"\n"
+        head = b""  # until the start marker: what the login printed, never passed on
         while chunk := os.read(fd, 65536):
-            self._chunks.put(chunk)
+            if head is not None:
+                head += chunk
+                at = head.find(lead)
+                if at < 0:
+                    head = head[-len(lead) :]
+                    continue
+                chunk, head = head[at + len(lead) :], None
+            if chunk:
+                self._chunks.put(chunk)
         self._chunks.put(None)
 
     def _drain(self) -> None:
-        for raw in self._proc.stderr:
-            self._stderr.append(raw)
+        raw = b"".join(self._proc.stderr)
+        self._stderr.append(self._markers.between(raw)[0])
 
     def write(self, data: bytes) -> None:
         try:
@@ -287,6 +359,8 @@ class _SshDuplex:
         return chunk
 
     def _said(self) -> str:
+        # The output has ended, so the command is ending: its stderr is about to close.
+        self._threads[1].join(5)
         return " ".join(_text(b"".join(self._stderr)).split())[-300:]
 
     def close(self) -> None:
@@ -344,8 +418,9 @@ class SshRunner:
                 "StrictHostKeyChecking=yes",
             ]
 
-    def command(self, argv: Sequence[str]) -> list[str]:
-        """The local command line: ssh options, the destination, one quoted remote command.
+    def command(self, argv: Sequence[str], markers: Markers) -> list[str]:
+        """The local command line: ssh options, the destination, one quoted remote command
+        between `markers`.
 
         OpenSSH passes the remote command to the user's shell as one string; quoting every
         word makes that shell see exactly `argv`.
@@ -358,13 +433,14 @@ class SshRunner:
             str(self.board.port),
             "--",
             f"{self.board.user}@{self.board.host}",
-            remote,
+            markers.wrap(remote),
         ]
 
     def run(self, argv: Sequence[str], *, input: bytes | None = None, timeout: float) -> Result:
+        markers = Markers.new()
         try:
             done = subprocess.run(
-                self.command(argv),
+                self.command(argv, markers),
                 input=input,
                 stdin=subprocess.DEVNULL if input is None else None,
                 capture_output=True,
@@ -373,13 +449,19 @@ class SshRunner:
             )
         except subprocess.TimeoutExpired as e:
             raise RunError(f"{argv[0]} on the board host did not end within {timeout:.0f} s") from e
-        return Result(done.returncode, done.stdout, done.stderr)
+        stdout, status = markers.between(done.stdout)
+        stderr, _ = markers.between(done.stderr)
+        # The end marker's status is the command's; without it the command did not finish
+        # (or never ran), and ssh's own status says why.
+        return Result(done.returncode if status is None else status, stdout, stderr)
 
     def start(self, argv: Sequence[str]) -> _SshStream:
-        return _SshStream(self.command(argv))
+        markers = Markers.new()
+        return _SshStream(self.command(argv, markers), markers)
 
     def duplex(self, argv: Sequence[str]) -> _SshDuplex:
-        return _SshDuplex(self.command(argv))
+        markers = Markers.new()
+        return _SshDuplex(self.command(argv, markers), markers)
 
 
 # who is using the board ---------------------------------------------------------------
