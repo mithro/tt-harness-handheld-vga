@@ -17,22 +17,30 @@ drivers and the feedback). A failed build is a result; nothing is retried or rel
 
 It prints one line per build with the time remaining and the expected finish time.
 
-    uv run python scripts/demo_pool_run.py run --host H --port P --uart U \\
-        --known-hosts F [--toolchain T ...] [ID ...]
+    uv run python scripts/demo_pool_run.py run --board-id ps1:pi3 --host H --port P \\
+        --uart U --known-hosts F [--toolchain T ...] [ID ...]
 
-`run` loads each of those bitstreams on the board, one load at a time, through
-`tt_harness.host.run.demo_session` (the board host's activity check first: a busy board
-stops the whole run) and runs `tt_harness.host.demo_console.run_checks` over its console: the
-boot report with the boot at-speed check, `seg`, `state`, the measured `mode`, `atspeed N`
-(N the reference's `clocks`) and the framebuffer read-back with its match. It never builds:
-a design whose build in the default directory does not have the current identity
-(`demo_build.reusable`) is an error for that design. The two designs with asynchronous resets
-(`TWICE`) are loaded twice per toolchain, because a check needs a new configuration. For
-`ttsky25a/tt_um_gamepad_pmod_demo` the same load goes on (`gamepad_check`): it waits until
-the demo.json step holding `a` has started, reads the framebuffer again, then holds `start`
-with the console's `press` and reads it once more, and records which pixels changed each
-time. Everything goes to `work/demo-pool/<shuttle>/<macro>/run-<toolchain>-<k>/`
-(`console.log`, the PNGs) and `run-<toolchain>-<k>.json` beside it.
+`run` checks first that every build of the plan exists with the current identity
+(`demo_build.reusable`; it never builds, and a missing build is an error before anything
+else). The plan is every design on every toolchain, twice for the two designs with
+asynchronous resets (`TWICE`, because a check needs a new configuration): 20 loads for the
+whole pool. It then claims the board through the fpgas.online broker (`BROKER`, its CLI),
+for the plan's estimate `CLAIM_MARGIN` times over, and refuses to start without an idle
+claim; the claim is released on every way out, an exception or Ctrl-C included. A load the
+claim's time left does not cover is not started.
+
+Each load goes through `tt_harness.host.run.demo_session` (the board host's activity check
+first: a busy board stops the whole run) and runs `tt_harness.host.demo_console.run_checks`
+over its console: the boot report with the boot at-speed check, `seg`, `state`, the measured
+`mode`, `atspeed N` (N the reference's `clocks`) and the framebuffer read-back with its
+match. For `ttsky25a/tt_um_gamepad_pmod_demo` the same load goes on (`gamepad_check`): it
+waits until the demo.json step holding `a` has started (the times from the design's
+demo.json, `step_window`), reads the framebuffer again, then holds `start` with the console's
+`press` and reads it once more, and records which pixels changed each time; each read must
+lie in its window by the firmware's clock, or the check records the error. Everything goes
+to `work/demo-pool/<shuttle>/<macro>/run-<toolchain>-<k>/` (`console.log`, the PNGs) and
+`run-<toolchain>-<k>.json` beside it. The exit status is 0 only when every load passed every
+verdict (`load_ok`), 1 when one did not, 2 when the run stopped.
 """
 
 from __future__ import annotations
@@ -40,20 +48,23 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import re
 import struct
 import subprocess
 import sys
 import time
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tt_harness import cli, demo_build, manifest, pool, verdict
 from tt_harness.core.stimulus import RESET_CLOCKS
+from tt_harness.demo.validate import gamepad_bits
 from tt_harness.host import demo_console, readback
 from tt_harness.host import run as hw
-from tt_harness.host.readback import Picture
+from tt_harness.host.readback import BlockError, Picture
 from tt_harness.tools import REPO
 
 BOARD = "arty"
@@ -175,7 +186,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
 # rst_n)`), loaded twice per toolchain.
 TWICE = ("ttihp26a/tt_um_urish_rings", "ttsky26a/tt_um_algofoogle_dottee")
 GAMEPAD = "ttsky25a/tt_um_gamepad_pmod_demo"
-GAMEPAD_STEP_MS = 15_000  # the demo.json step holding `a` starts this long after the release
+STEP_BUTTONS = (("a",),)  # the demo.json step whose picture is read back
+STEP_SETTLE_MS = 500  # read it this long after that step started
 PRESS = (("start",),)
 PRESS_MS = 20_000
 _RELEASE = re.compile(rb"^state t_ms=(\d+) rst_n=1 source=enable\r?$", re.MULTILINE)
@@ -224,39 +236,125 @@ def _fb_timeout_s(boot: demo_console.Boot) -> float:
     return fb_s * 1.5 + demo_console.FB_FRAME_WAIT_S + demo_console.COMMAND_TIMEOUT_S
 
 
-def gamepad_check(console: demo_console.Console, result, out: Path) -> dict:
-    """On the gamepad design's load, after `run_checks`: the scripted press and a console
-    press, each read back and compared with the picture before it."""
+@dataclass(frozen=True)
+class StepWindow:
+    """When the demo.json step holding `STEP_BUTTONS` holds, in ms after the release."""
+
+    start_ms: int  # the step's report is sent
+    end_ms: int  # the next gamepad report, or the end of the pass (rst_n 0, the report again)
+
+
+def step_window(demo: dict) -> StepWindow:
+    """`StepWindow` from the gamepad design's demo.json, as the firmware's runner plays it
+    (`firmware/runner.c`): one entry (no duration timer), its steps from the release; a
+    `wait_ms` waits; past the last step the pass ends with a reset."""
+    projects = demo["projects"]
+    if len(projects) != 1:
+        raise ValueError(f"the gamepad check needs one demo.json entry, not {len(projects)}")
+    t, reports = 0, []
+    for step in projects[0]["steps"]:
+        if "wait_ms" in step:
+            t += step["wait_ms"]
+        elif "gamepad" in step:
+            controllers = tuple(tuple(c["buttons"]) for c in step["gamepad"])
+            reports.append((t, gamepad_bits(controllers)))
+    want = gamepad_bits(STEP_BUTTONS)
+    for i, (at, word) in enumerate(reports):
+        if word == want:
+            end = reports[i + 1][0] if i + 1 < len(reports) else t
+            if end - at <= STEP_SETTLE_MS:
+                raise ValueError(f"the step holding {STEP_BUTTONS} lasts {end - at} ms")
+            return StepWindow(at, end)
+    raise ValueError(f"no demo.json gamepad step holds exactly {STEP_BUTTONS}")
+
+
+def gamepad_check(console: demo_console.Console, result, out: Path, window: StepWindow) -> dict:
+    """On the gamepad design's load, after `run_checks`: the scripted step and a console
+    press, each read back and compared with the picture before it.
+
+    Each read must lie in its window, by the firmware's time (`state t_ms`, asked right after
+    the read): the first (run_checks') before the step starts; the step's after it started
+    and before it ends; the press's before both the press's release (`until_ms`) and the
+    step's end, when the runner writes its own report again (a console press replaces the
+    whole gamepad word until then: `firmware/main.c` `cmd_press`, `press_release`). A read
+    outside its window, or one that could not be made, is the recorded `error`, and no
+    difference is computed from it."""
+    doc: dict = {"error": None}
+
+    def failed(why: str) -> dict:
+        doc["error"] = why
+        return doc
+
     found = _RELEASE.findall(bytes(console.received))
     if len(found) != 1:
-        raise demo_console.ConsoleError(f"expected one runner release line, found {found!r}")
+        return failed(f"expected one runner release line, found {found!r}")
     release_ms = int(found[0])
+    start_ms, end_ms = release_ms + window.start_ms, release_ms + window.end_ms
+    doc.update(release_ms=release_ms, step_start_ms=start_ms, step_end_ms=end_ms)
+    if result.framebuffer is None:
+        return failed(f"no first read-back: {result.framebuffer_match.verdict.detail}")
     before = read_png(result.framebuffer)
+    first_ms = console.state(demo_console.COMMAND_TIMEOUT_S).t_ms
+    doc["first"] = {"done_by_ms": first_ms}
+    if first_ms >= start_ms:
+        return failed(
+            f"the first read-back finished by t_ms={first_ms}, not before the step holding "
+            f"{STEP_BUTTONS} started at t_ms={start_ms}"
+        )
     while (state := console.state(demo_console.COMMAND_TIMEOUT_S)).t_ms < (
-        release_ms + GAMEPAD_STEP_MS + 500
+        start_ms + STEP_SETTLE_MS
     ):
         time.sleep(0.5)
-    step_state = dataclasses.asdict(state)
-    held = console.fb(_fb_timeout_s(result.boot))
-    readback.write_png(held, out / "framebuffer-step-a.png")
+    doc["step"] = {"state": dataclasses.asdict(state)}
+    try:
+        held = console.fb(_fb_timeout_s(result.boot))
+    except (demo_console.ConsoleError, BlockError) as e:
+        return failed(f"the step's read-back failed: {e}")
+    held_ms = console.state(demo_console.COMMAND_TIMEOUT_S).t_ms
+    doc["step"].update(
+        done_by_ms=held_ms, png=str(readback.write_png(held, out / "framebuffer-step-a.png"))
+    )
+    if held_ms >= end_ms:
+        return failed(
+            f"the step's read-back finished by t_ms={held_ms}, after the step ended at "
+            f"t_ms={end_ms}"
+        )
     press = console.press(PRESS, PRESS_MS, demo_console.COMMAND_TIMEOUT_S)
-    pressed = console.fb(_fb_timeout_s(result.boot))
-    readback.write_png(pressed, out / "framebuffer-press-start.png")
-    after = console.state(demo_console.COMMAND_TIMEOUT_S)
-    return {
-        "release_ms": release_ms,
-        "step": {
-            "state": step_state,
-            "png": str(out / "framebuffer-step-a.png"),
-            "changed_from_first_fb": changed(before, held),
-        },
-        "press": {
-            **dataclasses.asdict(press),
-            "png": str(out / "framebuffer-press-start.png"),
-            "changed_from_step_fb": changed(held, pressed),
-            "state_after_fb": dataclasses.asdict(after),
-        },
-    }
+    doc["press"] = dataclasses.asdict(press)
+    try:
+        pressed = console.fb(_fb_timeout_s(result.boot))
+    except (demo_console.ConsoleError, BlockError) as e:
+        return failed(f"the press's read-back failed: {e}")
+    pressed_ms = console.state(demo_console.COMMAND_TIMEOUT_S).t_ms
+    doc["press"].update(
+        done_by_ms=pressed_ms,
+        png=str(readback.write_png(pressed, out / "framebuffer-press-start.png")),
+    )
+    limit = min(press.until_ms, end_ms)
+    if pressed_ms >= limit:
+        return failed(
+            f"the press's read-back finished by t_ms={pressed_ms}, after the press held "
+            f"(until t_ms={press.until_ms}, the step's end t_ms={end_ms})"
+        )
+    if not before.width == held.width == pressed.width or not (
+        before.height == held.height == pressed.height
+    ):
+        return failed("the three read-backs are not all one size")
+    doc["step"]["changed_from_first_fb"] = changed(before, held)
+    doc["press"]["changed_from_step_fb"] = changed(held, pressed)
+    return doc
+
+
+def gamepad_ok(doc: dict | None) -> bool:
+    """No gamepad check, or one whose reads all lay in their windows and each changed the
+    picture."""
+    if doc is None:
+        return True
+    return (
+        doc["error"] is None
+        and doc["step"]["changed_from_first_fb"]["pixels"] > 0
+        and doc["press"]["changed_from_step_fb"]["pixels"] > 0
+    )
 
 
 def _reference(project_id: str) -> verdict.Reference:
@@ -286,6 +384,11 @@ def existing_build(project_id: str, toolchain: str) -> demo_build.DemoBuildResul
 def run_one(board: hw.Board, runner: hw.Runner, project_id: str, toolchain: str, k: int) -> dict:
     built = existing_build(project_id, toolchain)
     ref = _reference(project_id)
+    window = (
+        step_window(json.loads(demo_json(project_id).read_text()))
+        if (project_id == GAMEPAD)
+        else None
+    )
     out = work_dir(project_id) / f"run-{toolchain}-{k}"
     started = datetime.now(UTC).isoformat(timespec="seconds")
     began = time.monotonic()
@@ -293,8 +396,8 @@ def run_one(board: hw.Board, runner: hw.Runner, project_id: str, toolchain: str,
     with hw.demo_session(built, board, runner) as console:
         try:
             result = demo_console.run_checks(console, built, ref, out)
-            if project_id == GAMEPAD:
-                extra = gamepad_check(console, result, out)
+            if window is not None:
+                extra = gamepad_check(console, result, out, window)
         finally:
             (out / demo_console.LOG_NAME).write_bytes(bytes(console.received))
     record = json.loads(demo_build.record_path(built.bitstream.parent).read_text())
@@ -322,33 +425,179 @@ def run_one(board: hw.Board, runner: hw.Runner, project_id: str, toolchain: str,
     return doc
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
-    board = hw.Board(host=args.host, port=args.port, uart=args.uart, user=args.user)
-    runner = hw.SshRunner(board, known_hosts=args.known_hosts)
-    ids = args.ids or list(pool.POOL)
-    plan = [
+# The board's claim, through the fpgas.online broker's CLI (the one way this script reaches
+# the broker). `claim` refuses a board whose in-use check is not "idle" ("in use", or
+# "unknown"), and so does this script.
+BROKER = ("uvx", "--refresh", "--from", "fpgas-online-mcp@latest", "fpgas-online")
+BROKER_TIMEOUT_S = 300.0
+CLAIM_MAX_MIN = 240  # the broker's limit
+CLAIM_MARGIN = 1.5  # the claim covers the plan's estimate this many times over
+# Estimates of one load, wall time: ssh, the upload of the bitstream and script,
+# openFPGALoader, the removal and the relay's exit (LOAD_OVERHEAD_S); the boot report with
+# its at-speed check (demo_console.BOOT_TIMEOUT_S, a limit, taken whole); the commands; the
+# framebuffer, 320x240 at the console's baud. The gamepad load adds its wait for the step
+# and two more read-backs.
+LOAD_OVERHEAD_S = 60.0
+FB_READ_S = (320 * 240 + 64) * 10 / demo_console.BAUD + demo_console.FB_FRAME_WAIT_S
+COMMANDS_S = 4 * demo_console.COMMAND_TIMEOUT_S
+
+
+class BrokerError(RuntimeError):
+    """The broker refused, failed, or answered with something unusable."""
+
+
+@dataclass(frozen=True)
+class Claim:
+    claim_id: str
+    board: str
+    expires: datetime  # UTC
+
+    def left_s(self) -> float:
+        return (self.expires - datetime.now(UTC)).total_seconds()
+
+
+def broker_cli(args: list[str]) -> dict:
+    """One broker command (`BROKER` + `args` + `--json`), its JSON answer; `BrokerError`
+    when it fails (its own message, capped)."""
+    try:
+        done = subprocess.run(
+            [*BROKER, *args, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=BROKER_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise BrokerError(f"the broker command {args[0]} could not run: {e}") from e
+    if done.returncode != 0:
+        said = " ".join(done.stderr.split())[-400:]
+        raise BrokerError(f"the broker refused {args[0]} (status {done.returncode}): {said}")
+    try:
+        return json.loads(done.stdout)
+    except ValueError as e:
+        raise BrokerError(f"the broker's answer to {args[0]} is not JSON: {e}") from e
+
+
+class Broker:
+    """Claims and releases a board through `call` (`broker_cli`; a fake in the tests)."""
+
+    def __init__(self, call=broker_cli) -> None:
+        self._call = call
+
+    def claim(self, board: str, purpose: str, minutes: int) -> Claim:
+        doc = self._call(["claim", board, "--purpose", purpose, "--minutes", str(minutes)])
+        try:
+            claim = Claim(
+                str(doc["claim_id"]),
+                str(doc["board"]),
+                datetime.fromisoformat(doc["expires"]).astimezone(UTC),
+            )
+            verdict = doc["in_use"]["verdict"]
+        except (KeyError, TypeError, ValueError) as e:
+            raise BrokerError(f"the broker's claim answer is unusable ({e!r}): {doc!r}") from e
+        if verdict != "idle" or claim.board != board:
+            self.release(claim.claim_id)
+            raise BrokerError(
+                f"the claim of {board} is for {claim.board!r} with the in-use check "
+                f"{verdict!r}, not an idle {board}; released"
+            )
+        return claim
+
+    def release(self, claim_id: str) -> None:
+        self._call(["release", claim_id])
+
+
+def run_plan(ids: list[str], toolchains: list[str]) -> list[tuple[str, str, int]]:
+    """Every load: each design on each toolchain, twice for the designs of `TWICE`."""
+    return [
         (pid, tc, k)
         for pid in ids
-        for tc in args.toolchain
+        for tc in toolchains
         for k in range(1, (2 if pid in TWICE else 1) + 1)
     ]
-    # Every build is checked before the first load: nothing is built while holding the board.
+
+
+def load_estimate_s(project_id: str) -> float:
+    """The estimate of one load of `project_id`, in seconds (see `LOAD_OVERHEAD_S`)."""
+    s = LOAD_OVERHEAD_S + demo_console.BOOT_TIMEOUT_S + demo_console.MODE_WAIT_S
+    s += COMMANDS_S + FB_READ_S
+    if project_id == GAMEPAD:
+        window = step_window(json.loads(demo_json(project_id).read_text()))
+        s += window.start_ms / 1000 + 2 * FB_READ_S + COMMANDS_S
+    return s
+
+
+def claim_minutes(plan: list[tuple[str, str, int]]) -> int:
+    """The claim's length for `plan`: its estimate, `CLAIM_MARGIN` times over."""
+    return math.ceil(sum(load_estimate_s(pid) for pid, _, _ in plan) * CLAIM_MARGIN / 60)
+
+
+def load_ok(doc: dict) -> bool:
+    """The load's verdicts all passed: at-speed exact, the read-back exact, and the gamepad
+    check (if any) in its windows with both changes seen."""
+    return (
+        doc["atspeed"]["verdict"] == "exact"
+        and doc["framebuffer"]["verdict"] == "exact"
+        and gamepad_ok(doc["gamepad"])
+    )
+
+
+def _cmd_run(args: argparse.Namespace, broker: Broker | None = None) -> int:
+    """Every load of the plan under one claim of `args.board_id`, released on every way out.
+    0: every load passed; 1: some verdict did not; 2: the run stopped (board busy, the
+    claim, a failure: the error is in that load's JSON)."""
+    board = hw.Board(host=args.host, port=args.port, uart=args.uart, user=args.user)
+    runner = hw.SshRunner(board, known_hosts=args.known_hosts)
+    broker = broker or Broker()
+    plan = run_plan(args.ids or list(pool.POOL), args.toolchain)
+    # Every build is checked before the claim: nothing is built while holding the board.
     for pid, tc, _ in plan:
         existing_build(pid, tc)
-    worst, times = 0, []
+    minutes = claim_minutes(plan)
+    if minutes > CLAIM_MAX_MIN:
+        print(f"the plan needs a claim of {minutes} min, over {CLAIM_MAX_MIN}: split it")
+        return 2
+    try:
+        claim = broker.claim(args.board_id, f"tt-harness pool run, {len(plan)} loads", minutes)
+    except BrokerError as e:
+        print(f"no claim of {args.board_id}, not starting: {e}", flush=True)
+        return 2
+    print(f"claimed {claim.board} until {claim.expires:%H:%M} UTC ({claim.claim_id})", flush=True)
+    released = False
+    try:
+        code = _run_claimed(board, runner, plan, claim)
+    finally:  # also on an exception and on Ctrl-C
+        try:
+            broker.release(claim.claim_id)
+            released = True
+            print(f"released {claim.claim_id}", flush=True)
+        except BrokerError as e:
+            print(f"WARNING: the claim {claim.claim_id} was not released: {e}", flush=True)
+    return code if released else 2
+
+
+def _run_claimed(board: hw.Board, runner: hw.Runner, plan: list, claim: Claim) -> int:
+    worst = 0
     for i, (pid, tc, k) in enumerate(plan):
-        guess = (sum(times) / len(times) if times else 40.0) * (len(plan) - i)
-        _progress(f"run {i + 1}/{len(plan)}: {pid} {tc} load {k}", guess)
+        need = load_estimate_s(pid) * CLAIM_MARGIN
+        if claim.left_s() < need:
+            why = f"the claim has {claim.left_s():.0f} s left, this load needs about {need:.0f} s"
+            print(f"run {pid} {tc} {k} not started, stopping: {why}", flush=True)
+            _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": why})
+            return 2
+        left = sum(load_estimate_s(p) for p, _, _ in plan[i:])
+        _progress(f"run {i + 1}/{len(plan)}: {pid} {tc} load {k}", left)
         try:
             doc = run_one(board, runner, pid, tc, k)
         except hw.BoardBusy as e:
-            print(f"board busy, stopping: {'; '.join(e.reasons)}", flush=True)
+            why = f"board busy: {'; '.join(e.reasons)}"
+            print(f"run {pid} {tc} {k} stopping: {why}", flush=True)
+            _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": why})
             return 2
         except (hw.RunError, demo_console.ConsoleError, OSError, ValueError) as e:
             print(f"run {pid} {tc} {k} FAILED, stopping: {type(e).__name__}: {e}", flush=True)
             _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": str(e)})
             return 2
-        times.append(doc["run"]["seconds"])
         fb = doc["framebuffer"]
         line = (
             f"run {i + 1}/{len(plan)} {pid} {tc} load {k}: atspeed {doc['atspeed']['verdict']}"
@@ -356,12 +605,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f" ({fb['differing_pixels']} px, frame {fb['frame']}) in {doc['run']['seconds']} s"
         )
         if doc["gamepad"]:
-            line += (
-                f"; step a changed {doc['gamepad']['step']['changed_from_first_fb']}"
-                f"; press start changed {doc['gamepad']['press']['changed_from_step_fb']}"
-            )
-        print(f"{datetime.now():%H:%M:%S} {line}", flush=True)
-        worst = max(worst, 0 if doc["atspeed"]["verdict"] == "exact" else 1)
+            g = doc["gamepad"]
+            if g["error"]:
+                line += f"; gamepad check ERROR: {g['error']}"
+            else:
+                line += (
+                    f"; step a changed {g['step']['changed_from_first_fb']}"
+                    f"; press start changed {g['press']['changed_from_step_fb']}"
+                )
+        ok = load_ok(doc)
+        print(f"{datetime.now():%H:%M:%S} {line}{'' if ok else ' [NOT OK]'}", flush=True)
+        worst = max(worst, 0 if ok else 1)
     return worst
 
 
@@ -380,6 +634,15 @@ def long_match(project_id: str, toolchain: str, k: int, seconds: int = LONG_S) -
     from tt_harness import reference
 
     run_doc = json.loads((work_dir(project_id) / f"run-{toolchain}-{k}.json").read_text())
+    if run_doc["framebuffer"]["png"] is None:
+        doc = {
+            "id": project_id,
+            "toolchain": toolchain,
+            "load": k,
+            "error": f"no read-back to match: {run_doc['framebuffer']['detail']}",
+        }
+        _write(work_dir(project_id) / f"longmatch-{toolchain}-{k}.json", doc)
+        return doc
     ref = verdict.load_reference(verdict.default_reference_dir(), project_id)
     sources = pool.load_sources(project_id)
     clocks = ref.clock_hz * seconds
@@ -421,6 +684,9 @@ def _cmd_longmatch(args: argparse.Namespace) -> int:
         if args.ids and pid not in args.ids:
             continue
         found = long_match(pid, doc["run"]["toolchain"], doc["run"]["load"])
+        if "error" in found:
+            print(f"{pid} {found['toolchain']} load {found['load']}: {found['error']}", flush=True)
+            continue
         print(
             f"{pid} {found['toolchain']} load {found['load']}: prefix equal "
             f"{found['prefix_equals_shared_reference']}; {found['verdict']}: {found['detail']}",
@@ -437,6 +703,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("ids", nargs="*", metavar="ID", help="default: every pool design")
     b.set_defaults(func=_cmd_build)
     r = sub.add_parser("run", help="load each pool build on the board and check it")
+    r.add_argument("--board-id", required=True, help="the broker's name, e.g. ps1:pi3")
     r.add_argument("--host", required=True)
     r.add_argument("--port", type=int, required=True)
     r.add_argument("--uart", required=True)
