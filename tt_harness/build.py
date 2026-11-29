@@ -365,7 +365,7 @@ def _root_fields(root: pc.Classified) -> dict:
 def _nextpnr_clocks(text: str, log: Path) -> dict[str, _NextpnrClock]:
     """Net name -> clock, from the pre-pack script's `tt-harness clock` lines."""
     try:
-        roots = pc.classify(pc.parse_roots(text))
+        roots = pc.classify(pc.parse_roots(text), "pclk")
     except ValueError as e:
         raise TimingError(str(e), log) from e
     nets = {}
@@ -581,7 +581,7 @@ def parse_vivado(text: str, plan: ClockPlan, log: Path) -> dict[str, TimingDomai
         raise TimingError(f"unconstrained: Vivado check_timing reports {detail}", log)
 
     try:
-        classes = pc.classify(pc.parse_roots(text))
+        classes = pc.classify(pc.parse_roots(text), "pclk")
     except ValueError as e:
         raise TimingError(str(e), log) from e
     names = {"sys": "sys", "pclk": "pclk"}

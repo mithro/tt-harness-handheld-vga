@@ -237,7 +237,7 @@ def test_prepack_still_finds_a_clock_made_by_logic_beside_a_tied_off_pin() -> No
     assert set(ctx.clocks) == {"clk0", "project_clk", "slow"}
     assert "tt-harness clock root: slow\n" in text
     assert "tt-harness clock contributor: slow FDRE pclk rising direct no-async\n" in text
-    assert pc.classify(pc.parse_roots(text))["slow"].kind == "register"
+    assert pc.classify(pc.parse_roots(text), "pclk")["slow"].kind == "register"
     assert "dsp.CLK$const" not in text.replace(
         "tied-off clock pin: dsp.CLK (net 'dsp.CLK$const')", ""
     )

@@ -1314,7 +1314,7 @@ def test_prepack_counts_a_self_connection_as_an_intra_clock_path() -> None:
     # The same walk reports what drives each project clock.
     assert "tt-harness clock root: slow\n" in plain
     assert "tt-harness clock contributor: slow FDRE pclk rising direct no-async\n" in plain
-    assert pc.classify(pc.parse_roots(plain))["slow"].kind == "register"
+    assert pc.classify(pc.parse_roots(plain), "pclk")["slow"].kind == "register"
 
 
 def test_requirement_ns() -> None:

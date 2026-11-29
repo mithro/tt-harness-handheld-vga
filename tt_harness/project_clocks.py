@@ -128,9 +128,7 @@ def parse_roots(text: str) -> dict[str, tuple[Contributor, ...]]:
     return {name: tuple(found) for name, found in roots.items()}
 
 
-def classify(
-    roots: dict[str, tuple[Contributor, ...]], reference: str = "pclk"
-) -> dict[str, Classified]:
+def classify(roots: dict[str, tuple[Contributor, ...]], reference: str) -> dict[str, Classified]:
     """The class of every root (see the module docstring). `reference` is the name the facts
     give the clock the roots are made from: `pclk` in the compare build, `project` in the
     demo build."""
@@ -247,7 +245,7 @@ def vivado_constraints(
     roots: dict[str, tuple[Contributor, ...]],
     pclk_pin: str,
     pclk_period_ns: float,
-    reference: str = "pclk",
+    reference: str,
 ) -> str:
     """Tcl defining every project clock and its relationships, for `tt_harness.build`.
 
@@ -487,8 +485,11 @@ def main(argv: list[str]) -> int:
     facts, out, pclk_pin, pclk_period, *rest = argv[1:]
     if len(rest) > 1:
         raise SystemExit(f"project_clocks.py: too many arguments: {argv[1:]}")
+    # The compare build's call (build.py `_VIVADO_CLOCKS`) has four arguments, and that call
+    # is in the golden compare Tcl, which must not change: so its reference is named here.
+    reference = rest[0] if rest else "pclk"
     tcl = vivado_constraints(
-        parse_roots(Path(facts).read_text()), pclk_pin, float(pclk_period), *rest
+        parse_roots(Path(facts).read_text()), pclk_pin, float(pclk_period), reference
     )
     Path(out).write_text(tcl)
     return 0

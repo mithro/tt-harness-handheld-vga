@@ -53,12 +53,12 @@ def render() -> dict[str, str]:
         stem = roots.stem.removeprefix("roots-")
         found = pc.parse_roots(roots.read_text())
         out[f"classify-{stem}.txt"] = "".join(
-            f"{name}: {c!r}\n" for name, c in pc.classify(found).items()
+            f"{name}: {c!r}\n" for name, c in pc.classify(found, "pclk").items()
         )
         for plan_name in ("settle3", "sys100-pclk20-settle3"):
             period = PLANS[plan_name].pclk_period_ns
             out[f"constraints-{stem}-{plan_name}.tcl"] = pc.vivado_constraints(
-                found, f"{arty.BUFG_NAME}/O", period
+                found, f"{arty.BUFG_NAME}/O", period, "pclk"
             )
     return out
 

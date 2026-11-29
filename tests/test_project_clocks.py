@@ -37,7 +37,7 @@ tt-harness clock contributor: project/nq_reg/Q FDRE pclk falling direct no-async
 
 
 def _classify(text: str) -> dict[str, pc.Classified]:
-    return pc.classify(pc.parse_roots(text))
+    return pc.classify(pc.parse_roots(text), "pclk")
 
 
 def _one(*contributors: str) -> pc.Classified:
@@ -188,7 +188,9 @@ SETTLE_2_PCLK_PERIOD_NS = 60.0
 
 
 def _tcl(text: str) -> str:
-    return pc.vivado_constraints(pc.parse_roots(text), "pclk_bufg/O", SETTLE_2_PCLK_PERIOD_NS)
+    return pc.vivado_constraints(
+        pc.parse_roots(text), "pclk_bufg/O", SETTLE_2_PCLK_PERIOD_NS, "pclk"
+    )
 
 
 def test_vivado_constraints_for_register_roots() -> None:
@@ -392,7 +394,7 @@ def test_classify_reads_the_reference_clock_by_its_name() -> None:
     assert (found.kind, found.from_pclk, found.signed_off) == ("register", True, True)
     assert found.reason == "a flip-flop clocked on project rising edges drives it"
     # Under the compare build's name the same facts name an unknown clock: not signed off.
-    assert pc.classify(roots)["project/hvsync_gen/vsync_reg/Q"].kind == "unclassified"
+    assert pc.classify(roots, "pclk")["project/hvsync_gen/vsync_reg/Q"].kind == "unclassified"
 
 
 def test_vivado_constraints_relate_the_named_reference_clock() -> None:
