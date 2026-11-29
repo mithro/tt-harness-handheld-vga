@@ -5,9 +5,13 @@ its stops and its exit status."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import signal
+import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -601,3 +605,196 @@ def test_longmatch_with_no_read_back_records_why(script, tmp_path, monkeypatch) 
     script._write(script.work_dir(pid) / "run-vivado-1.json", run_doc)
     doc = script.long_match(pid, "vivado", 1)
     assert doc["error"] == "no read-back to match: no usable framebuffer: x"
+
+
+# the broker's failures, the exit status, signals, and run_one's own logic -------------------
+
+
+def test_a_release_that_fails_in_any_way_is_claim_not_released(script) -> None:
+    def call(args):
+        raise RuntimeError("uvx is not installed")
+
+    with pytest.raises(script.ClaimNotReleased, match="RuntimeError: uvx is not installed") as e:
+        script.Broker(call).release("c-3")
+    assert e.value.claim_id == "c-3"
+
+
+def test_a_failed_release_after_a_refused_claim_reports_both(script) -> None:
+    cli = FakeCli(script, release_fails=True)
+    cli.answer = {**cli.answer, "in_use": {"verdict": "in use"}}
+    with pytest.raises(script.ClaimNotReleased) as e:
+        script.Broker(cli).claim("ps1:pi3", "p", 30)
+    said = str(e.value)
+    assert "boom" in said  # why the release failed
+    assert "BrokerError" in said and "'in use'" in said  # why it was being released
+
+
+def test_ctrl_c_and_a_failed_release_is_the_warning_and_exit_2(script, run_env, capfd) -> None:
+    def loads(pid, tc, k):
+        raise KeyboardInterrupt
+
+    run_env.loads = loads
+    cli = FakeCli(script, release_fails=True)
+    assert _run(script, run_env, cli) == 2  # not KeyboardInterrupt: the claim is still held
+    out = capfd.readouterr()
+    for stream in (out.out, out.err):
+        assert "*** WARNING: the claim c-1 was not released" in stream
+    pid, tc, k = run_env.calls[0]
+    doc = json.loads((script.work_dir(pid) / f"run-{tc}-{k}.json").read_text())
+    assert doc["error"].startswith("KeyboardInterrupt")
+
+
+def test_the_signal_handlers_are_restored_after_a_run(script, run_env) -> None:
+    before = {sig: signal.getsignal(sig) for sig in script.HELD_SIGNALS}
+    assert _run(script, run_env, FakeCli(script)) == 0
+    assert {sig: signal.getsignal(sig) for sig in script.HELD_SIGNALS} == before
+
+
+# A run in its own process, its load blocked, its broker a fake that writes down each call.
+_DRIVER = """
+import importlib.util, json, sys, time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+script_path, work, out = map(Path, sys.argv[1:4])
+spec = importlib.util.spec_from_file_location("dpr", script_path)
+m = importlib.util.module_from_spec(spec)
+sys.modules["dpr"] = m
+spec.loader.exec_module(m)
+m.WORK = work
+m.existing_build = lambda pid, tc: SimpleNamespace(clock_hz=25_175_000, atspeed_clocks=1_000_000)
+m._reference = lambda pid: None
+
+
+def run_one(*args):
+    (out / "loading").write_text("")
+    time.sleep(120)
+
+
+m.run_one = run_one
+calls = []
+
+
+def call(args):
+    calls.append(args)
+    (out / "calls.json").write_text(json.dumps(calls))
+    if args[0] == "claim":
+        expires = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+        return {"claim_id": "c-1", "board": "ps1:pi3", "expires": expires,
+                "in_use": {"verdict": "idle"}}
+    return {"released": args[1]}
+
+
+args = SimpleNamespace(board_id="ps1:pi3", known_hosts=None, toolchain=["vivado"],
+                       ids=["tt07/tt_um_tinytapeout_dvd_screensaver"])
+try:
+    code = m._cmd_run(args, m.Broker(call), runner=object())
+    (out / "result").write_text(f"returned {code}")
+except BaseException as e:
+    (out / "result").write_text(f"raised {type(e).__name__}: {e}")
+    raise
+"""
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_signal_during_a_load_releases_the_claim_and_writes_the_error(
+    tmp_path: Path, sig
+) -> None:
+    driver, work, out = tmp_path / "driver.py", tmp_path / "work", tmp_path / "out"
+    driver.write_text(_DRIVER)
+    out.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, str(driver), str(SCRIPT), str(work), str(out)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not (out / "loading").exists():
+            assert proc.poll() is None, proc.stdout.read().decode(errors="replace")
+            assert time.monotonic() < deadline, "the fake load never started"
+            time.sleep(0.05)
+        proc.send_signal(sig)
+        said = proc.communicate(timeout=30)[0].decode(errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(10)
+    name = signal.Signals(sig).name
+    assert (out / "result").read_text() == f"raised KeyboardInterrupt: signal {name}", said
+    calls = json.loads((out / "calls.json").read_text())
+    assert calls[-1] == ["release", "c-1"], said
+    assert "released c-1" in said
+    (record,) = work.rglob("run-vivado-1.json")
+    assert json.loads(record.read_text())["error"] == f"KeyboardInterrupt: signal {name}"
+
+
+@pytest.fixture
+def session_env(script, tmp_path: Path, monkeypatch):
+    """The real `run_one` over a fake session: `checks` stands for run_checks, `close` is
+    raised as the session ends, `gamepad` stands for gamepad_check."""
+    monkeypatch.setattr(script, "WORK", tmp_path / "work")
+    env = SimpleNamespace(checks=lambda: "the verdicts", close=None, gamepad=None)
+
+    @contextlib.contextmanager
+    def demo_session(built, board, runner):
+        yield SimpleNamespace(received=bytearray(b"demo ok\r\n"))
+        if env.close is not None:
+            raise env.close
+
+    def run_checks(console, built, ref, out):
+        out.mkdir(parents=True, exist_ok=True)
+        return env.checks()
+
+    monkeypatch.setattr(script.hw, "demo_session", demo_session)
+    monkeypatch.setattr(script.demo_console, "run_checks", run_checks)
+    monkeypatch.setattr(script, "gamepad_check", lambda console, result, out, w: env.gamepad())
+    monkeypatch.setattr(
+        script,
+        "_load_doc",
+        lambda built, result, extra, *rest: {"result": result, "gamepad": extra},
+    )
+    env.run = lambda pid: script.run_one(
+        hw.Board("h", 1, UART), object(), pid, "vivado", 1, script.Prepared(_built(), None)
+    )
+    return env
+
+
+PLAIN = "tt07/tt_um_tinytapeout_dvd_screensaver"
+
+
+def test_run_one_keeps_the_verdicts_when_the_session_fails_to_end(script, session_env) -> None:
+    session_env.close = hw.RunError("our console relay (pid 4242) did not exit")
+    with pytest.raises(script.AfterLoadError) as e:
+        session_env.run(PLAIN)
+    doc = json.loads((script.work_dir(PLAIN) / "run-vivado-1.json").read_text())
+    assert doc == e.value.doc
+    assert doc["result"] == "the verdicts"
+    assert doc["after_load_error"] == "RunError: our console relay (pid 4242) did not exit"
+    log = script.work_dir(PLAIN) / "run-vivado-1" / demo_console.LOG_NAME
+    assert log.read_bytes() == b"demo ok\r\n"
+
+
+def test_run_one_raises_a_failure_of_the_checks_themselves(script, session_env) -> None:
+    def checks():
+        raise demo_console.ConsoleError("no demo line")
+
+    session_env.checks = checks
+    with pytest.raises(demo_console.ConsoleError, match="no demo line"):
+        session_env.run(PLAIN)
+    assert not (script.work_dir(PLAIN) / "run-vivado-1.json").exists()  # _run_claimed writes it
+    log = script.work_dir(PLAIN) / "run-vivado-1" / demo_console.LOG_NAME
+    assert log.read_bytes() == b"demo ok\r\n"  # the console's bytes are kept all the same
+
+
+def test_run_one_keeps_the_verdicts_when_the_gamepad_check_raises(script, session_env) -> None:
+    def gamepad():
+        raise demo_console.ConsoleError("state: no reply")
+
+    session_env.gamepad = gamepad
+    doc = session_env.run(script.GAMEPAD)
+    assert doc["result"] == "the verdicts"
+    assert doc["gamepad"] == {"error": "the gamepad check failed: ConsoleError: state: no reply"}
+    assert not script.gamepad_ok(doc["gamepad"])
+    assert json.loads((script.work_dir(script.GAMEPAD) / "run-vivado-1.json").read_text()) == doc

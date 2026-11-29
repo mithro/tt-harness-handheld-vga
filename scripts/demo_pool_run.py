@@ -55,6 +55,7 @@ import dataclasses
 import json
 import math
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -65,6 +66,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from tt_harness import cli, demo_build, manifest, pool, verdict
+from tt_harness.boards import arty_demo
 from tt_harness.core.stimulus import RESET_CLOCKS
 from tt_harness.demo.validate import gamepad_bits
 from tt_harness.host import demo_console, readback
@@ -236,11 +238,6 @@ def changed(a: Picture, b: Picture) -> dict:
     return {"pixels": len(xs), "box": box}
 
 
-def _fb_timeout_s(boot: demo_console.Boot) -> float:
-    fb_s = (boot.fb_width * boot.fb_height + 64) * 10 / demo_console.BAUD
-    return fb_s * 1.5 + demo_console.FB_FRAME_WAIT_S + demo_console.COMMAND_TIMEOUT_S
-
-
 @dataclass(frozen=True)
 class StepWindow:
     """When the demo.json step holding `STEP_BUTTONS` holds, in ms after the release."""
@@ -306,13 +303,22 @@ def gamepad_check(console: demo_console.Console, result, out: Path, window: Step
             f"the first read-back finished by t_ms={first_ms}, not before the step holding "
             f"{STEP_BUTTONS} started at t_ms={start_ms}"
         )
-    while (state := console.state(demo_console.COMMAND_TIMEOUT_S)).t_ms < (
-        start_ms + STEP_SETTLE_MS
-    ):
-        time.sleep(0.5)
+    target_ms = start_ms + STEP_SETTLE_MS
+    # The firmware's time runs with the wall's: the wait is bounded by the time left to the
+    # step and one command's slack (`gamepad_worst_s`), even if that time stopped.
+    wait_s = (target_ms - first_ms) / 1000 + demo_console.COMMAND_TIMEOUT_S
+    give_up = time.monotonic() + wait_s
+    while (state := console.state(demo_console.COMMAND_TIMEOUT_S)).t_ms < target_ms:
+        if time.monotonic() >= give_up:
+            return failed(
+                f"the firmware's time reached only t_ms={state.t_ms}, not the step's "
+                f"t_ms={target_ms}, in the {wait_s:.0f} s waited"
+            )
+        time.sleep(GAMEPAD_POLL_S)
     doc["step"] = {"state": dataclasses.asdict(state)}
+    fb_timeout = demo_console.fb_timeout_s(result.boot.fb_width, result.boot.fb_height)
     try:
-        held = console.fb(_fb_timeout_s(result.boot))
+        held = console.fb(fb_timeout)
     except (demo_console.ConsoleError, BlockError) as e:
         return failed(f"the step's read-back failed: {e}")
     held_ms = console.state(demo_console.COMMAND_TIMEOUT_S).t_ms
@@ -327,7 +333,7 @@ def gamepad_check(console: demo_console.Console, result, out: Path, window: Step
     press = console.press(PRESS, PRESS_MS, demo_console.COMMAND_TIMEOUT_S)
     doc["press"] = dataclasses.asdict(press)
     try:
-        pressed = console.fb(_fb_timeout_s(result.boot))
+        pressed = console.fb(fb_timeout)
     except (demo_console.ConsoleError, BlockError) as e:
         return failed(f"the press's read-back failed: {e}")
     pressed_ms = console.state(demo_console.COMMAND_TIMEOUT_S).t_ms
@@ -348,6 +354,20 @@ def gamepad_check(console: demo_console.Console, result, out: Path, window: Step
     doc["step"]["changed_from_first_fb"] = changed(before, held)
     doc["press"]["changed_from_step_fb"] = changed(held, pressed)
     return doc
+
+
+GAMEPAD_POLL_S = 0.5  # between two `state`s while waiting for the step
+
+
+def gamepad_worst_s(window: StepWindow, fb_size: tuple[int, int] = arty_demo.FB_SIZE) -> float:
+    """The longest `gamepad_check` can take: the first `state`; the wait for the step (its
+    start and settling, measured from the release, plus the wait's slack of one command, a
+    last pause and a last `state`); then the read-back, a `state`, the press, the read-back
+    and a `state`."""
+    c = demo_console.COMMAND_TIMEOUT_S
+    fb = demo_console.fb_timeout_s(*fb_size)
+    wait = (window.start_ms + STEP_SETTLE_MS) / 1000 + c + GAMEPAD_POLL_S + c
+    return c + wait + fb + c + c + fb + c
 
 
 def gamepad_ok(doc: dict | None) -> bool:
@@ -439,7 +459,10 @@ def run_one(
             try:
                 result = demo_console.run_checks(console, built, ref, out)
                 if window is not None:
-                    extra = gamepad_check(console, result, out, window)
+                    try:
+                        extra = gamepad_check(console, result, out, window)
+                    except Exception as e:  # noqa: BLE001 (recorded; run_checks' verdicts kept)
+                        extra = {"error": f"the gamepad check failed: {type(e).__name__}: {e}"}
             finally:
                 (out / demo_console.LOG_NAME).write_bytes(bytes(console.received))
             checked = True
@@ -497,12 +520,6 @@ FB_READ_S = (320 * 240 + 64) * 10 / demo_console.BAUD + demo_console.FB_FRAME_WA
 COMMANDS_S = 4 * demo_console.COMMAND_TIMEOUT_S
 
 
-FB_WORST_S = (
-    (320 * 240 + 64) * 10 / demo_console.BAUD * 1.5
-    + demo_console.FB_FRAME_WAIT_S
-    + demo_console.COMMAND_TIMEOUT_S
-)  # the time limit of one read-back, as run_checks and gamepad_check set it
-
 # The boards this script loads, by the broker's name: the one input (`run --board-id`), from
 # which the host, port and UART follow. The broker gives none of them (its `status` and
 # `boards` answers carry the id, condition and in-use verdict only), so they are here, in one
@@ -527,6 +544,7 @@ class ClaimNotReleased(BrokerError):
     def __init__(self, claim_id: str, why: object) -> None:
         super().__init__(f"the claim {claim_id} was not released: {why}")
         self.claim_id = claim_id
+        self.why = why
 
 
 class ClaimStateUnknown(BrokerError):
@@ -582,44 +600,59 @@ class Broker:
         self._call = call
 
     def claim(self, board: str, purpose: str, minutes: int) -> Claim:
+        claim_id = None  # set as soon as the answer names one: from then on it is ours
         try:
             doc = self._call(["claim", board, "--purpose", purpose, "--minutes", str(minutes)])
-        except KeyboardInterrupt:
-            raise ClaimStateUnknown("interrupted while the broker was claiming") from None
-        claim_id = doc.get("claim_id") if isinstance(doc, dict) else None
-        if not isinstance(claim_id, str) or not claim_id:
-            raise ClaimStateUnknown(f"the broker's claim answer has no claim_id: {_capped(doc)}")
-        held = True  # ours to release until it is handed to the caller
-        try:
+            claim_id = _claim_id(doc)
+            if claim_id is None:
+                raise ClaimStateUnknown(
+                    f"the broker's claim answer has no claim_id: {_capped(doc)}"
+                )
+            return _parsed(doc, claim_id, board)
+        except BaseException as e:
+            if claim_id is None:
+                if isinstance(e, KeyboardInterrupt):
+                    raise ClaimStateUnknown("interrupted while the broker was claiming") from None
+                raise
             try:
-                claim = Claim(
-                    claim_id,
-                    str(doc["board"]),
-                    datetime.fromisoformat(doc["expires"]).astimezone(UTC),
-                )
-                verdict = doc["in_use"]["verdict"]
-            except (KeyError, TypeError, ValueError) as e:
-                raise BrokerError(
-                    f"the broker's claim answer is unusable ({e!r}): {_capped(doc)}; released"
-                ) from e
-            if verdict != "idle" or claim.board != board:
-                raise BrokerError(
-                    f"the claim of {board} is for {claim.board!r} with the in-use check "
-                    f"{verdict!r}, not an idle {board}; released"
-                )
-            held = False
-            return claim
-        finally:
-            if held:
                 self.release(claim_id)
+            except ClaimNotReleased as r:  # both: why it was released, and why that failed
+                raise ClaimNotReleased(
+                    claim_id, f"{r.why}; it was being released because {type(e).__name__}: {e}"
+                ) from e
+            raise
 
     def release(self, claim_id: str) -> None:
         try:
             self._call(["release", claim_id])
-        except BrokerError as e:
-            raise ClaimNotReleased(claim_id, e) from e
+        except Exception as e:
+            raise ClaimNotReleased(claim_id, f"{type(e).__name__}: {e}") from e
         except KeyboardInterrupt:
             raise ClaimNotReleased(claim_id, "interrupted while releasing") from None
+
+
+def _claim_id(doc: object) -> str | None:
+    found = doc.get("claim_id") if isinstance(doc, dict) else None
+    return found if isinstance(found, str) and found else None
+
+
+def _parsed(doc: dict, claim_id: str, board: str) -> Claim:
+    """The claim the broker's answer describes; `BrokerError` unless it is an idle `board`."""
+    try:
+        claim = Claim(
+            claim_id, str(doc["board"]), datetime.fromisoformat(doc["expires"]).astimezone(UTC)
+        )
+        verdict = doc["in_use"]["verdict"]
+    except (KeyError, TypeError, ValueError) as e:
+        raise BrokerError(
+            f"the broker's claim answer is unusable ({e!r}): {_capped(doc)}; released"
+        ) from e
+    if verdict != "idle" or claim.board != board:
+        raise BrokerError(
+            f"the claim of {board} is for {claim.board!r} with the in-use check "
+            f"{verdict!r}, not an idle {board}; released"
+        )
+    return claim
 
 
 def _warn(text: str) -> None:
@@ -650,19 +683,13 @@ def load_estimate_s(project_id: str) -> float:
 
 
 def load_worst_s(project_id: str, prepared: Prepared) -> float:
-    """The longest one load of `project_id` can take: the sum of its time limits."""
-    host = hw.COMMAND_TIMEOUT_S
-    console = demo_console.COMMAND_TIMEOUT_S
-    s = host  # the activity check
-    s += 4 * host  # the directory, the two uploads and their check
-    s += hw.LISTEN_TIMEOUT_S + hw.LOAD_TIMEOUT_S
-    s += demo_console.BOOT_TIMEOUT_S + demo_console.boot_check_wait_s(prepared.built)
-    s += 4 * console + demo_console.MODE_WAIT_S + FB_WORST_S  # seg, state, mode, atspeed, fb
-    s += host + hw.RELAY_EXIT_S + 3 * host  # the removal; the relay's exit, its last poll
+    """The longest one load of `project_id` can take: the sum of each part's own figure, kept
+    beside the code that sets its time limits (the session's open and close:
+    `run.SESSION_WORST_S`; the checks: `demo_console.checks_worst_s`; the gamepad check:
+    `gamepad_worst_s`)."""
+    s = hw.SESSION_WORST_S + demo_console.checks_worst_s(prepared.built, arty_demo.FB_SIZE)
     if project_id == GAMEPAD:
-        window = step_window(json.loads(demo_json(project_id).read_text()))
-        s += (window.start_ms + STEP_SETTLE_MS) / 1000  # the wait for the step
-        s += 5 * console + 2 * FB_WORST_S  # the states, the press, two read-backs
+        s += gamepad_worst_s(step_window(json.loads(demo_json(project_id).read_text())))
     return s
 
 
@@ -706,6 +733,28 @@ def _cmd_run(
         print(f"the plan needs a claim of {minutes} min, over {CLAIM_MAX_MIN}: split it")
         return 2
     purpose = f"tt-harness pool run, {len(plan)} loads"
+    # SIGTERM and SIGHUP end Python without its `finally` blocks: while a claim may be held
+    # they are Ctrl-C instead, so that the release (or its WARNING) always runs.
+    old = {sig: signal.signal(sig, _interrupted) for sig in HELD_SIGNALS}
+    try:
+        return _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose)
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+HELD_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def _interrupted(signum: int, frame) -> None:
+    raise KeyboardInterrupt(f"signal {signal.Signals(signum).name}")
+
+
+def _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose) -> int:
+    """`_cmd_run` from the claim on: the claim released on every way out, its failure a
+    WARNING and exit 2 whatever stopped the run; else what stopped it is raised again."""
+    released = False
+    stopped: BaseException | None = None  # an exception or Ctrl-C, raised once released
     try:
         claim = broker.claim(args.board_id, purpose, minutes)
     except ClaimNotReleased as e:
@@ -722,15 +771,18 @@ def _cmd_run(
     except BrokerError as e:
         print(f"no claim of {args.board_id}, not starting: {e}", flush=True)
         return 2
-    print(f"claimed {claim.board} until {claim.expires:%H:%M} UTC ({claim.claim_id})", flush=True)
-    released = False
     try:
+        print(
+            f"claimed {claim.board} until {claim.expires:%H:%M} UTC ({claim.claim_id})", flush=True
+        )
         if claim.board != args.board_id:  # the claimed board is the one loaded, or none is
             print(f"the claim {claim.claim_id} is of {claim.board}, not {args.board_id}: no load")
             code = 2
         else:
             code = _run_claimed(board, runner, plan, prepared, claim)
-    finally:  # also on an exception and on Ctrl-C
+    except BaseException as e:  # noqa: BLE001 (raised again once the claim is released)
+        stopped, code = e, 2
+    finally:
         try:
             broker.release(claim.claim_id)
             released = True
@@ -740,7 +792,11 @@ def _cmd_run(
                 f"{e}. It is still held: release it with "
                 f"`{' '.join((*BROKER, 'release', claim.claim_id))}`"
             )
-    return code if released else 2
+    if not released:
+        return 2  # after the WARNING, whatever stopped the run
+    if stopped is not None:
+        raise stopped
+    return code
 
 
 def _stop(pid: str, tc: str, k: int, why: str) -> int:
