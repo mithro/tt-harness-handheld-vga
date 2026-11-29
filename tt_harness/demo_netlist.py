@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tt_harness import input_gate
+from tt_harness import project_clocks as pc
 from tt_harness.boards import arty_demo
 from tt_harness.build import BuildError, TimingError
 from tt_harness.core import cdc
@@ -48,6 +49,15 @@ _SEQ_CLOCK = {
     "RAMB36E1": ("CLKARDCLK", "CLKBWRCLK"),
 }
 _LUTRAM = re.compile(r"^RAM(32|64|128|256)(X\d+[SD]|M)$")
+# A set or clear tied to one of these is off, as the toolchains' facts scripts read it.
+TIED = ("0", "1", "x", "z")
+
+
+def _root(name: str) -> str:
+    """The name of the root a flip-flop drives, in the facts given to `classify`."""
+    return f"{name}/Q"
+
+
 _RAMB_SKIP = re.compile(r"^(CASCADE|REGCLK|INJECT|CLK)")
 
 
@@ -145,6 +155,52 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
 
     clock_memo: dict = {}
 
+    def clock_source(bit) -> tuple[str, str] | None:
+        """The cell and pin a clock net comes from, through clock buffers."""
+        for _ in range(input_gate.MAX_CLOCK_HOPS):
+            found = driver.get(bit)
+            if found is None or cells[found[0]]["type"] not in CLOCK_BUFFERS:
+                return found
+            ins = cells[found[0]]["connections"].get("I", [])
+            if len(ins) != 1:
+                return None
+            bit = ins[0]
+        return None
+
+    def root_facts(name: str) -> dict[str, tuple[pc.Contributor, ...]]:
+        """The facts `project_clocks.classify` reads, as the toolchain's script states them,
+        for the root that flip-flop `name` drives and the roots above it up to the project
+        clock (the caller has found it at the top); {} for a clock pin of unknown inversion."""
+        facts: dict[str, tuple[pc.Contributor, ...]] = {}
+        while name is not None and _root(name) not in facts:
+            cell = cells[name]
+            conns = cell["connections"]
+            inverted = input_gate._inverted(cell)
+            if inverted is None:
+                return {}
+            above = clock_source(conns["C"][0])
+            parent = (
+                above[0]
+                if above and above[1] == "Q" and (cells[above[0]]["type"] in FLIP_FLOPS)
+                else None
+            )
+            live = [
+                b
+                for b in conns.get(input_gate.ASYNC_PINS.get(cell["type"], ""), [])
+                if b not in TIED
+            ]
+            facts[_root(name)] = (
+                pc.Contributor(
+                    cell=cell["type"],
+                    clock=PROJECT if parent is None else f"root:{_root(parent)}",
+                    falling=cell["type"].endswith("_1") != inverted,
+                    direct=True,  # followed through clock buffers only
+                    asynchronous=bool(live),
+                ),
+            )
+            name = parent
+        return facts
+
     def clock_domain(bit) -> str | None:
         """The domain of a clock net, None for a constant (a tied-off clock pin)."""
         if bit in ("0", "1", "x", "z"):
@@ -177,15 +233,23 @@ def netlist_crossings(netlist: dict, top: str) -> NetlistCrossings:
                 result = SYS
             elif ctype in FLIP_FLOPS and pin == "Q":
                 # A clock the project derives from its own flip-flop: in the project family
-                # when that flip-flop is on the project clock (or on such a clock itself).
-                # Its timing is the pre-pack script's and `tt_harness.project_clocks`'s.
+                # when that flip-flop is on the project clock (or on such a clock itself) and
+                # `project_clocks.classify` signs the root off, from the same facts the
+                # toolchain's script gives it (`root_facts`): one rule for both.
                 clock_memo[bit] = "a loop of clocks made by flip-flops"  # until known
                 parent = cells[name]["connections"].get("C", [])
                 via = clock_domain(parent[0]) if len(parent) == 1 else None
-                if via == PROJECT:
-                    result = PROJECT
-                else:
+                if via != PROJECT:
                     result = f"{ctype}.{pin} ({name}) on the clock {via}"
+                else:
+                    facts = root_facts(name)
+                    found = pc.classify(facts, PROJECT)[_root(name)] if facts else None
+                    if found is None:
+                        result = f"{ctype}.{pin} ({name}) with an unreadable IS_C_INVERTED"
+                    elif found.signed_off:
+                        result = PROJECT
+                    else:
+                        result = f"{ctype}.{pin} ({name}), {found.kind}: {found.reason}"
             else:
                 result = f"{ctype}.{pin} ({name})"
             break

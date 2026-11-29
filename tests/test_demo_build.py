@@ -21,6 +21,7 @@ import pytest
 
 from tt_harness import clock_build as cb
 from tt_harness import demo_build, demo_netlist, mmcm_fasm, pool, verdict
+from tt_harness import project_clocks as pc
 from tt_harness.build import BuildError, InputDriverError, TimingError
 from tt_harness.core import cdc, clocking
 from tt_harness.demo import validate
@@ -136,10 +137,16 @@ def test_cross_domain_path_outside_a_synchroniser_fails(tmp_path: Path) -> None:
 SYS_BIT, PROJECT_BIT = 43, 44
 
 
-def _with_derived_clock(source_clock: int, sys_reader: str | None = None) -> dict:
+def _with_derived_clock(
+    source_clock: int,
+    sys_reader: str | None = None,
+    root_type: str = "FDRE",
+    root_pins: dict | None = None,
+) -> dict:
     """The good fixture plus a clock made by a flip-flop on `source_clock` (dottee's
     `vsync` clocking `frame_counter`): `root` clocks two flip-flops that feed each other. With
-    `sys_reader` a flip-flop on sys reads one of them, marked `sys_reader` (or unmarked: "")."""
+    `sys_reader` a flip-flop on sys reads one of them, marked `sys_reader` (or unmarked: "").
+    `root` is a `root_type`, with `root_pins` (its set or clear) in place of `R`."""
     netlist = _netlist("good")
     module = netlist["modules"]["crossing_fixture"]
     template = next(c for c in module["cells"].values() if c["type"] == "FDRE")
@@ -152,6 +159,11 @@ def _with_derived_clock(source_clock: int, sys_reader: str | None = None) -> dic
 
     root, a, b, s = 900, 901, 902, 903
     module["cells"]["root"] = ff(source_clock, root, root)
+    module["cells"]["root"]["type"] = root_type
+    if root_pins is not None:
+        del module["cells"]["root"]["connections"]["R"]
+        module["cells"]["root"]["connections"].update(root_pins)
+        module["cells"]["root"]["port_directions"].update(dict.fromkeys(root_pins, "input"))
     module["cells"]["frame_counter_a"] = ff(root, b, a)
     module["cells"]["frame_counter_b"] = ff(root, a, b)
     if sys_reader is not None:
@@ -181,6 +193,71 @@ def test_a_path_from_a_derived_clock_to_sys_is_still_a_crossing() -> None:
 def test_a_clock_from_anything_but_the_project_clock_is_refused(clock: int) -> None:
     found = demo_netlist.netlist_crossings(_with_derived_clock(clock), "crossing_fixture")
     with pytest.raises(TimingError, match=r"a clock net comes from FDRE\.Q \(root\) on the clock"):
+        demo_netlist.check_netlist_crossings(found, LOG)
+
+
+@pytest.mark.parametrize(
+    ("root_type", "pins"),
+    [("FDCE", {"CLR": [SYS_BIT + 100]}), ("FDPE", {"PRE": [SYS_BIT + 100]})],
+    ids=["FDCE live clear", "FDPE live set"],
+)
+def test_a_root_classify_would_not_sign_off_is_refused_at_the_netlist(root_type, pins) -> None:
+    netlist = _with_derived_clock(PROJECT_BIT, root_type=root_type, root_pins=pins)
+    found = demo_netlist.netlist_crossings(netlist, "crossing_fixture")
+    with pytest.raises(
+        TimingError,
+        match=rf"comes from {root_type}\.Q \(root\), unclassified: a {root_type} with an "
+        "asynchronous set or clear drives it",
+    ):
+        demo_netlist.check_netlist_crossings(found, LOG)
+
+
+@pytest.mark.parametrize(
+    ("root_type", "pins", "inverted"),
+    [
+        ("FDCE", {"CLR": ["0"]}, None),  # its clear tied off: classify's `register`
+        ("FDPE", {"PRE": ["0"]}, None),
+        ("FDRE", None, "1"),  # an inverted clock pin: the falling edge, classify's `derived`
+    ],
+    ids=["FDCE tied clear", "FDPE tied set", "FDRE inverted"],
+)
+def test_a_root_classify_signs_off_is_in_the_project_family(root_type, pins, inverted) -> None:
+    netlist = _with_derived_clock(PROJECT_BIT, root_type=root_type, root_pins=pins)
+    if inverted is not None:
+        netlist["modules"]["crossing_fixture"]["cells"]["root"]["parameters"]["IS_C_INVERTED"] = (
+            inverted
+        )
+    found = demo_netlist.netlist_crossings(netlist, "crossing_fixture")
+    assert demo_netlist.check_netlist_crossings(found, LOG) == {
+        "project->sys": 1,
+        "sys->project": 5,
+    }
+
+
+def test_an_fdre_1_root_is_refused_at_the_netlist() -> None:
+    """FDRE_1 is no flip-flop type of the netlist walk (`input_gate.FLIP_FLOPS`; Yosys gives
+    a falling-edge flip-flop as an FDRE with IS_C_INVERTED), so its clock is no domain."""
+    netlist = _with_derived_clock(PROJECT_BIT, root_type="FDRE_1")
+    found = demo_netlist.netlist_crossings(netlist, "crossing_fixture")
+    with pytest.raises(TimingError, match=r"comes from FDRE_1\.Q \(root\), which is no known"):
+        demo_netlist.check_netlist_crossings(found, LOG)
+
+
+def test_the_netlist_gives_classify_the_toolchain_scripts_facts() -> None:
+    """The inverted FDRE root's facts are what the scripts print, so classify's answer for
+    them (`derived`, signed off) is the netlist's."""
+    facts = pc.parse_roots(
+        "tt-harness clock root: root/Q\n"
+        "tt-harness clock contributor: root/Q FDRE project falling direct no-async\n"
+    )
+    assert pc.classify(facts, "project")["root/Q"].kind == pc.DERIVED
+
+
+def test_a_clock_pin_of_unknown_inversion_is_refused_at_the_netlist() -> None:
+    netlist = _with_derived_clock(PROJECT_BIT)
+    netlist["modules"]["crossing_fixture"]["cells"]["root"]["parameters"]["IS_C_INVERTED"] = "x"
+    found = demo_netlist.netlist_crossings(netlist, "crossing_fixture")
+    with pytest.raises(TimingError, match=r"FDRE\.Q \(root\) with an unreadable IS_C_INVERTED"):
         demo_netlist.check_netlist_crossings(found, LOG)
 
 
