@@ -654,7 +654,7 @@ def test_the_signal_handlers_are_restored_after_a_run(script, run_env) -> None:
 # A run in its own process, its load blocked, its broker a fake that writes down each call;
 # with "slow-release", the release takes `RELEASE_S` and says when it starts and ends.
 _DRIVER = """
-import importlib.util, json, sys, time
+import importlib.util, json, os, signal, sys, time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -693,9 +693,24 @@ def call(args):
     return {"released": args[1]}
 
 
+class Broker(m.Broker):
+    # "held-getter": a second SIGTERM as the run's finally first reads `held`, once the
+    # load started (before the release's own signal handling).
+    @property
+    def held(self):
+        if mode == "held-getter" and (out / "loading").exists() and not (out / "sent2").exists():
+            (out / "sent2").write_text("")
+            os.kill(os.getpid(), signal.SIGTERM)
+        return self.__dict__.get("_held")
+
+    @held.setter
+    def held(self, value):
+        self.__dict__["_held"] = value
+
+
 args = SimpleNamespace(board_id="ps1:pi3", known_hosts=None, toolchain=["vivado"],
                        ids=["tt07/tt_um_tinytapeout_dvd_screensaver"])
-code = m._cmd_run(args, m.Broker(call), runner=object())
+code = m._cmd_run(args, Broker(call), runner=object())
 (out / "result").write_text(f"returned {code}")
 """.replace("RELEASE_S", "2.0")
 
@@ -755,6 +770,19 @@ def test_a_second_signal_during_the_release_does_not_stop_it(tmp_path: Path, sig
     assert (out / "release-done").exists(), said
     assert "released c-1" in said and "WARNING" not in said, said
     assert status == -sig, said
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_second_signal_before_the_release_starts_does_not_stop_it(tmp_path: Path, sig) -> None:
+    # The second SIGTERM lands as the finally reads `broker.held`: from the first signal on,
+    # later ones are only recorded, so the release still runs.
+    status, said, _, out = _signalled_run(tmp_path, sig, "held-getter")
+    assert (out / "sent2").exists(), said
+    calls = json.loads((out / "calls.json").read_text())
+    assert calls[-1] == ["release", "c-1"], said
+    assert "released c-1" in said and "WARNING" not in said, said
+    assert "ignored after the first signal, until the claim was settled: SIGTERM" in said
+    assert status == -sig, said  # the first signal, not the second
 
 
 def test_a_signal_while_claiming_is_the_warning_then_the_signal(script, run_env, capfd) -> None:

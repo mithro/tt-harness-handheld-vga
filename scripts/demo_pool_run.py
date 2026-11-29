@@ -783,6 +783,7 @@ def _cmd_run(
     old = {sig: signal.getsignal(sig) for sig in (*HELD_SIGNALS, signal.SIGINT)}
     for sig in HELD_SIGNALS:
         signal.signal(sig, _interrupted)
+    signal.signal(signal.SIGINT, _ctrl_c)
     try:
         return _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose)
     except Signalled as e:
@@ -805,12 +806,36 @@ class Signalled(KeyboardInterrupt):
         self.signum = signum
 
 
+LATER_SIGNALS: list[int] = []  # signals after the first, recorded and otherwise ignored
+
+
+def _disarm() -> None:
+    """From the first signal on, SIGTERM, SIGHUP and SIGINT are only recorded: none can cut
+    the session's cleanup, the release or its WARNING short (`_cmd_run` puts the handlers
+    back at the end)."""
+    for sig in (*HELD_SIGNALS, signal.SIGINT):
+        signal.signal(sig, _record)
+
+
+def _record(signum: int, frame) -> None:
+    LATER_SIGNALS.append(signum)
+
+
 def _interrupted(signum: int, frame) -> None:
+    _disarm()
     raise Signalled(signum)
+
+
+def _ctrl_c(signum: int, frame) -> None:
+    _disarm()
+    raise KeyboardInterrupt
 
 
 def _end_by(e: Signalled) -> None:
     """End this process by the signal that stopped the run (its exit status says so)."""
+    if LATER_SIGNALS:
+        later = ", ".join(signal.Signals(n).name for n in LATER_SIGNALS)
+        print(f"ignored after the first signal, until the claim was settled: {later}")
     sys.stdout.flush()
     sys.stderr.flush()
     signal.signal(e.signum, signal.SIG_DFL)
