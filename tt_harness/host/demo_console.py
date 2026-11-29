@@ -467,6 +467,29 @@ class Console:
         return picture
 
 
+# The longest `wait_mode(console, MODE_WAIT_S)` can take: its deadline, a last pause, and
+# the poll that starts before the deadline and the one after the pause.
+MODE_WORST_S = MODE_WAIT_S + MODE_POLL_S + 2 * COMMAND_TIMEOUT_S
+
+
+def fb_timeout_s(width: int, height: int) -> float:
+    """The time limit of one framebuffer read-back of `width` x `height`: the block at the
+    console's baud half as long again, the firmware's wait for two frame ends, a command."""
+    return (width * height + 64) * 10 / BAUD * 1.5 + FB_FRAME_WAIT_S + COMMAND_TIMEOUT_S
+
+
+def boot_worst_s(build: DemoBuildResult) -> float:
+    """The longest `wait_boot` can take in `run_checks`: `BOOT_TIMEOUT_S` up to `demo ...`,
+    the boot at-speed check's `boot_check_wait_s`, and `BOOT_TIMEOUT_S` again after it."""
+    return 2 * BOOT_TIMEOUT_S + boot_check_wait_s(build)
+
+
+def checks_worst_s(build: DemoBuildResult, fb_size: tuple[int, int]) -> float:
+    """The longest `run_checks` can take, in firmware seconds: the boot, `seg`, `state`,
+    the mode (`MODE_WORST_S`), `atspeed` and the read-back of a `fb_size` framebuffer."""
+    return boot_worst_s(build) + 3 * COMMAND_TIMEOUT_S + MODE_WORST_S + fb_timeout_s(*fb_size)
+
+
 def wait_mode(console: Console, wait_s: float) -> Mode:
     """`mode`, asked again while it is `pending` or `no_signal`, until `wait_s` of firmware
     time has passed; the last answer (a design with no picture stays `no_signal`).
@@ -621,9 +644,8 @@ def run_checks(
                     atspeed = _inconclusive(f"the at-speed check gave no CRC: {e}")
                 else:
                     atspeed = _atspeed_verdict(boot.check, n, crc, None, span, build)
-            fb_s = (boot.fb_width * boot.fb_height + 64) * 10 / BAUD
             try:
-                picture = console.fb(fb_s * 1.5 + FB_FRAME_WAIT_S + COMMAND_TIMEOUT_S)
+                picture = console.fb(fb_timeout_s(boot.fb_width, boot.fb_height))
             except (ConsoleError, BlockError) as e:
                 match = readback.unusable(f"no usable framebuffer: {e}")
             else:

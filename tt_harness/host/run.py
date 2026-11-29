@@ -71,6 +71,10 @@ IDLE_TIMEOUT_S = 5.0  # a started frame that goes quiet this long has lost bytes
 COMMAND_TIMEOUT_S = 60.0
 LOAD_TIMEOUT_S = 180.0
 LISTEN_TIMEOUT_S = 30.0
+CLOSE_WAIT_S = 10.0  # each wait for an ssh child to end: after its input closes, SIGTERM, SIGKILL
+JOIN_S = 10.0  # each wait for a reader thread of an ended ssh child
+SAID_JOIN_S = 5.0  # for an ended command's stderr, for its message
+RECEIVER_EXIT_S = 30.0  # `record`: for the receiver to exit after its frame (not a demo load)
 
 SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
@@ -290,12 +294,11 @@ class _SshStream:
         if self._proc.poll() is None:
             self._proc.terminate()
             try:
-                self._proc.wait(10)
+                self._proc.wait(CLOSE_WAIT_S)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
+                _kill(self._proc)
         # The reader ends at end of file; closing the pipe under it would not be safe.
-        self._pump_thread.join(10)
+        self._pump_thread.join(JOIN_S)
         if not self._pump_thread.is_alive():
             self._proc.stdout.close()
 
@@ -360,7 +363,7 @@ class _SshDuplex:
 
     def _said(self) -> str:
         # The output has ended, so the command is ending: its stderr is about to close.
-        self._threads[1].join(5)
+        self._threads[1].join(SAID_JOIN_S)
         return " ".join(_text(b"".join(self._stderr)).split())[-300:]
 
     def close(self) -> None:
@@ -370,16 +373,32 @@ class _SshDuplex:
             except BrokenPipeError:
                 pass
         try:
-            self._proc.wait(10)
+            self._proc.wait(CLOSE_WAIT_S)
         except subprocess.TimeoutExpired:
             self._proc.terminate()
             try:
-                self._proc.wait(10)
+                self._proc.wait(CLOSE_WAIT_S)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
+                _kill(self._proc)
         for t in self._threads:
-            t.join(10)
+            t.join(JOIN_S)
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """SIGKILL a local ssh child that ignored SIGTERM, and wait for it at most
+    `CLOSE_WAIT_S`: one that still has not ended is left, with a warning, not waited on."""
+    proc.kill()
+    try:
+        proc.wait(CLOSE_WAIT_S)
+    except subprocess.TimeoutExpired:
+        print(
+            f"tt-harness: warning: ssh child {proc.pid} did not end after SIGKILL", file=sys.stderr
+        )
+
+
+# The longest `_SshDuplex.close` can take: its three waits (after its input closes, after
+# SIGTERM, after SIGKILL) and the joins of its two reader threads.
+DUPLEX_CLOSE_WORST_S = 3 * CLOSE_WAIT_S + 2 * JOIN_S
 
 
 class SshRunner:
@@ -556,6 +575,9 @@ def _process(found: dict) -> dict:
 
 RELAY_EXIT_S = 20.0  # for our console relay to exit and free the UART after a session
 RELAY_POLL_S = 1.0
+# The longest `wait_relay_gone` can take: its deadline, a last pause, and the commands of a
+# poll that starts just before the deadline (`kill -0`, the probe, and SIGTERM).
+RELAY_WAIT_WORST_S = RELAY_EXIT_S + RELAY_POLL_S + 3 * COMMAND_TIMEOUT_S
 
 
 def wait_relay_gone(board: Board, runner: Runner, pid: int) -> None:
@@ -734,7 +756,7 @@ def record(
         meta["load_s"] = round(time.monotonic() - load_started, 2)
         meta["loader_output"] = " ".join(_text(loaded.stdout).split())[-400:]
         meta["receiver"] = stream.expect("received", timeout_s + 30)
-        meta["receiver_status"] = stream.wait(30)
+        meta["receiver_status"] = stream.wait(RECEIVER_EXIT_S)
         meta["receive_s"] = round(time.monotonic() - load_started, 2)
         data = parse_sent(_must(runner, ["python3", script, "send", remote_out], "fetching").stdout)
         if meta["receiver"].get("sha256") != hashlib.sha256(data).hexdigest():
@@ -786,6 +808,23 @@ class _Listening:
 
     def read(self, timeout_s: float) -> bytes:
         return self.duplex.read(timeout_s)
+
+
+# The longest `demo_session` can take besides its body: opening (the activity check's probe,
+# the directory, the two uploads and their check, the relay's listening line, the load) and
+# closing (an ended relay's message, the relay's close, the removal, the wait for the relay
+# to exit). `scripts/demo_pool_run.py` adds `demo_console`'s figure for the body.
+SESSION_WORST_S = (
+    COMMAND_TIMEOUT_S
+    + COMMAND_TIMEOUT_S
+    + 3 * COMMAND_TIMEOUT_S
+    + LISTEN_TIMEOUT_S
+    + LOAD_TIMEOUT_S
+    + SAID_JOIN_S
+    + DUPLEX_CLOSE_WORST_S
+    + COMMAND_TIMEOUT_S
+    + RELAY_WAIT_WORST_S
+)
 
 
 @contextlib.contextmanager
