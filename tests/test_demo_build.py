@@ -259,7 +259,9 @@ def test_nextpnr_refuses_a_root_without_facts() -> None:
         demo_build.parse_nextpnr(text, DVD_ACHIEVED, LOG)
 
 
-ROOT_PIN = "project/hvsync_gen/vsync_reg/Q"
+# dottee's root as Vivado's dottee build reports it: Vivado puts `vsync` (also `uo_out[3]`)
+# on a BUFG, whose output is the root.
+ROOT_PIN = "atspeed_uo_out_BUFG[3]_inst/O"
 
 
 def _vivado_with_root(
@@ -269,11 +271,12 @@ def _vivado_with_root(
     extra: str = "",
 ) -> str:
     """The dvd Vivado facts plus dottee's clock as the roots script and
-    `project_clocks.vivado_constraints` report it, and Vivado's figures for it."""
+    `project_clocks.vivado_constraints` report it in Vivado's dottee build (Tcl prints
+    `$tt_root(0)` substituted: the root pin), and Vivado's figures for it."""
     head = (
         f"tt-harness clock root: {ROOT_PIN}\n"
         f"tt-harness clock contributor: {ROOT_PIN} {contributor}\n"
-        f"tt-harness project clock: project_clk0 on $tt_root(0) kind {kind}\n"
+        f"tt-harness project clock: project_clk0 on {ROOT_PIN} kind {kind}\n"
         f"tt-harness clock: project_clk0 period {period} generated 1\n"
         "tt-harness slack: project_clk0 setup 70.100\n"
         "tt-harness slack: project_clk0 hold 0.210\n"
@@ -338,8 +341,19 @@ def test_vivado_still_refuses_an_unmarked_path_from_a_derived_clock_to_sys() -> 
 )
 def test_vivado_refuses_a_root_not_made_from_the_project_clock(contributor: str) -> None:
     text = _vivado_with_root(contributor, period="39.722", kind="unclassified")
-    with pytest.raises(TimingError, match=f"unconstrained: project_clk0, the clock {ROOT_PIN}"):
+    with pytest.raises(
+        TimingError, match=re.escape(f"unconstrained: project_clk0, the clock {ROOT_PIN}")
+    ):
         demo_build.parse_vivado(text, DVD_ACHIEVED, LOG)
+
+
+def test_vivado_refuses_a_root_clock_of_another_kind_than_its_facts() -> None:
+    with pytest.raises(TimingError, match="project_clk0 was written as derived, but its facts"):
+        demo_build.parse_vivado(_vivado_with_root(kind="derived"), DVD_ACHIEVED, LOG)
+    # A clock on a root the facts do not describe.
+    other = _vivado_with_root().replace(f"project_clk0 on {ROOT_PIN}", "project_clk0 on other/O")
+    with pytest.raises(TimingError, match="not the ones the facts describe"):
+        demo_build.parse_vivado(other, DVD_ACHIEVED, LOG)
 
 
 def test_unconstrained_domain_fails() -> None:

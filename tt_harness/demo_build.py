@@ -614,10 +614,12 @@ def _nextpnr_roots(text: str, achieved: Fraction, log: Path) -> dict[str, Root]:
     }
 
 
-# `project_clocks.vivado_constraints`'s line for each clock it writes, in the order of the
-# roots in the facts (`$tt_root(<n>)`).
+# `project_clocks.vivado_constraints`'s line for each clock it writes, as Vivado prints it:
+# `$tt_root(<n>)` substituted, so the root pin of the facts (the compare build's
+# `build._VIVADO_PROJECT_CLOCK`).
 _V_ROOT_CLOCK = re.compile(
-    r"^tt-harness project clock: (?P<name>\S+) on \$tt_root\((?P<index>\d+)\) kind \S+$",
+    r"^tt-harness project clock: (?P<name>\S+) on (?P<root>\S+) "
+    r"kind (?P<kind>register|derived|unclassified)$",
     re.MULTILINE,
 )
 
@@ -629,14 +631,15 @@ def _vivado_roots(text: str, achieved: Fraction, log: Path) -> dict[str, Root]:
             f"Vivado: clocks made from a stopped project clock: {[m['name'] for m in found]}",
             log,
         )
-    order = list(pc.parse_roots(text))
-    sources = {}
-    for m in found:
-        index = int(m["index"])
-        if index >= len(order):
-            raise TimingError(f"Vivado: {m['name']} is on root {index}, which has no facts", log)
-        sources[m["name"]] = order[index]
+    sources = {m["name"]: m["root"] for m in found}
     classes = classify_roots(text, sources, log)
+    for m in found:
+        if m["kind"] != classes[m["name"]].kind:
+            raise TimingError(
+                f"Vivado: {m['name']} was written as {m['kind']}, but its facts make it "
+                f"{classes[m['name']].kind}",
+                log,
+            )
     return {name: Root(sources[name], classes[name]) for name in sources}
 
 
