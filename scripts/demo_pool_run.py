@@ -51,14 +51,17 @@ verdict (`load_ok`), 1 when one did not, 2 when the run stopped.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
+import os
 import re
 import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from dataclasses import dataclass
@@ -551,6 +554,11 @@ class ClaimStateUnknown(BrokerError):
     """The broker may or may not hold a claim for us, and its claim_id is not known."""
 
 
+class BrokerUnanswered(BrokerError):
+    """The broker command ended without an answer: killed by a signal, or stopped at
+    `BROKER_TIMEOUT_S`. What it did is not known (a claim may have been made)."""
+
+
 @dataclass(frozen=True)
 class Claim:
     claim_id: str
@@ -572,8 +580,13 @@ def broker_cli(args: list[str]) -> dict:
             timeout=BROKER_TIMEOUT_S,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except subprocess.TimeoutExpired as e:
+        raise BrokerUnanswered(f"the broker command {args[0]} did not end: {e}") from e
+    except OSError as e:
         raise BrokerError(f"the broker command {args[0]} could not run: {e}") from e
+    if done.returncode < 0:
+        name = signal.Signals(-done.returncode).name
+        raise BrokerUnanswered(f"the broker command {args[0]} was killed by {name}")
     if done.returncode != 0:
         said = " ".join(done.stderr.split())[-400:]
         raise BrokerError(f"the broker refused {args[0]} (status {done.returncode}): {said}")
@@ -590,29 +603,34 @@ def _capped(doc: object) -> str:
 class Broker:
     """Claims and releases a board through `call` (`broker_cli`; a fake in the tests).
 
-    Once the broker's answer names a claim_id, that claim is ours: `claim` releases it on
-    every way out but returning it (an unusable answer, a claim that is not idle or is of
-    another board, Ctrl-C), and a release that fails is `ClaimNotReleased`. Without a
-    claim_id (an answer without one, Ctrl-C while the broker was claiming) the state is
-    `ClaimStateUnknown`."""
+    Once the broker's answer names a claim_id, that claim is ours, and `held` names it
+    until it is released: `claim` releases it itself on every way out but returning it (an
+    unusable answer, a claim that is not idle or is of another board, Ctrl-C), and returns
+    it still `held`, for the caller to release. A release that fails is `ClaimNotReleased`
+    (and the claim is no longer `held`: it is the caller's WARNING). Without a claim_id (an
+    answer without one, Ctrl-C while the broker was claiming, a broker command killed by a
+    signal or stopped at its time limit) the state is `ClaimStateUnknown`."""
 
     def __init__(self, call=broker_cli) -> None:
         self._call = call
+        self.held: str | None = None
 
     def claim(self, board: str, purpose: str, minutes: int) -> Claim:
-        claim_id = None  # set as soon as the answer names one: from then on it is ours
         try:
             doc = self._call(["claim", board, "--purpose", purpose, "--minutes", str(minutes)])
-            claim_id = _claim_id(doc)
-            if claim_id is None:
+            self.held = _claim_id(doc)
+            if self.held is None:
                 raise ClaimStateUnknown(
                     f"the broker's claim answer has no claim_id: {_capped(doc)}"
                 )
-            return _parsed(doc, claim_id, board)
+            return _parsed(doc, self.held, board)  # still held: the caller releases it
         except BaseException as e:
+            claim_id = self.held
             if claim_id is None:
-                if isinstance(e, KeyboardInterrupt):
-                    raise ClaimStateUnknown("interrupted while the broker was claiming") from None
+                if isinstance(e, KeyboardInterrupt):  # its cause: a signal is raised again
+                    raise ClaimStateUnknown("interrupted while the broker was claiming") from e
+                if isinstance(e, BrokerUnanswered):
+                    raise ClaimStateUnknown(str(e)) from e
                 raise
             try:
                 self.release(claim_id)
@@ -623,12 +641,34 @@ class Broker:
             raise
 
     def release(self, claim_id: str) -> None:
+        """Release `claim_id`, with SIGTERM, SIGHUP and Ctrl-C ignored while the broker
+        releases it (a second one would stop the release; it ends by `BROKER_TIMEOUT_S`)."""
         try:
-            self._call(["release", claim_id])
+            with _signals_held():
+                self._call(["release", claim_id])
         except Exception as e:
             raise ClaimNotReleased(claim_id, f"{type(e).__name__}: {e}") from e
         except KeyboardInterrupt:
             raise ClaimNotReleased(claim_id, "interrupted while releasing") from None
+        finally:
+            if self.held == claim_id:
+                self.held = None  # released, or the caller's WARNING
+
+
+@contextlib.contextmanager
+def _signals_held():
+    """SIGTERM, SIGHUP and SIGINT ignored inside (on the main thread; elsewhere signals are
+    not delivered anyway), their handlers put back after. The broker's process inherits the
+    ignoring."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    old = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (*HELD_SIGNALS, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 def _claim_id(doc: object) -> str | None:
@@ -734,64 +774,112 @@ def _cmd_run(
         return 2
     purpose = f"tt-harness pool run, {len(plan)} loads"
     # SIGTERM and SIGHUP end Python without its `finally` blocks: while a claim may be held
-    # they are Ctrl-C instead, so that the release (or its WARNING) always runs.
-    old = {sig: signal.signal(sig, _interrupted) for sig in HELD_SIGNALS}
+    # they are Ctrl-C instead (`Signalled`), so that the release (or its WARNING) always runs;
+    # the process then ends by that signal, as it would have.
+    old = {sig: signal.getsignal(sig) for sig in (*HELD_SIGNALS, signal.SIGINT)}
+    for sig in HELD_SIGNALS:
+        signal.signal(sig, _interrupted)
     try:
         return _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose)
+    except Signalled as e:
+        stopped_by = e
     finally:
         for sig, handler in old.items():
             signal.signal(sig, handler)
+    _end_by(stopped_by)
+    raise stopped_by  # not reached: the process has ended by the signal
 
 
 HELD_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
+class Signalled(KeyboardInterrupt):
+    """SIGTERM or SIGHUP (`signum`) while a claim may be held."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"signal {signal.Signals(signum).name}")
+        self.signum = signum
+
+
 def _interrupted(signum: int, frame) -> None:
-    raise KeyboardInterrupt(f"signal {signal.Signals(signum).name}")
+    raise Signalled(signum)
+
+
+def _end_by(e: Signalled) -> None:
+    """End this process by the signal that stopped the run (its exit status says so)."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    signal.signal(e.signum, signal.SIG_DFL)
+    os.kill(os.getpid(), e.signum)
+
+
+def _raise_signal(e: BaseException) -> None:
+    """Raise the `Signalled` that caused `e`, if one did."""
+    if isinstance(e.__cause__, Signalled):
+        raise e.__cause__
+
+
+def _hold_signals() -> None:
+    """For the release: SIGTERM, SIGHUP and Ctrl-C are ignored, so that a second one cannot
+    stop it (it ends by `BROKER_TIMEOUT_S`; the broker's process inherits the ignoring).
+    `_cmd_run` puts the handlers back."""
+    for sig in (*HELD_SIGNALS, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
 
 
 def _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose) -> int:
-    """`_cmd_run` from the claim on: the claim released on every way out, its failure a
-    WARNING and exit 2 whatever stopped the run; else what stopped it is raised again."""
+    """`_cmd_run` from the claim on: the claim (`broker.held` from the moment the broker
+    names it) released on every way out, its failure a WARNING and exit status 2 (but for a
+    signal, which is raised again); else what stopped the run is raised again."""
     released = False
     stopped: BaseException | None = None  # an exception or Ctrl-C, raised once released
+    code = 2
     try:
-        claim = broker.claim(args.board_id, purpose, minutes)
-    except ClaimNotReleased as e:
-        _warn(
-            f"{e}. It is still held: release it with `{' '.join((*BROKER, 'release', e.claim_id))}`"
-        )
-        return 2
-    except ClaimStateUnknown as e:
-        _warn(
-            f"the state of the claim of {args.board_id} is unknown ({e}). Check it with "
-            f"`{CLAIMS_COMMAND}` and release any claim of ours"
-        )
-        return 2
-    except BrokerError as e:
-        print(f"no claim of {args.board_id}, not starting: {e}", flush=True)
-        return 2
-    try:
+        try:
+            claim = broker.claim(args.board_id, purpose, minutes)
+        except ClaimNotReleased as e:
+            _warn(
+                f"{e}. It is still held: release it with "
+                f"`{' '.join((*BROKER, 'release', e.claim_id))}`"
+            )
+            _raise_signal(e)
+            return 2
+        except ClaimStateUnknown as e:
+            _warn(
+                f"the state of the claim of {args.board_id} is unknown ({e}). Check it with "
+                f"`{CLAIMS_COMMAND}` and release any claim of ours"
+            )
+            _raise_signal(e)
+            return 2
+        except BrokerError as e:
+            print(f"no claim of {args.board_id}, not starting: {e}", flush=True)
+            return 2
         print(
             f"claimed {claim.board} until {claim.expires:%H:%M} UTC ({claim.claim_id})", flush=True
         )
         if claim.board != args.board_id:  # the claimed board is the one loaded, or none is
             print(f"the claim {claim.claim_id} is of {claim.board}, not {args.board_id}: no load")
-            code = 2
         else:
             code = _run_claimed(board, runner, plan, prepared, claim)
     except BaseException as e:  # noqa: BLE001 (raised again once the claim is released)
         stopped, code = e, 2
     finally:
-        try:
-            broker.release(claim.claim_id)
-            released = True
-            print(f"released {claim.claim_id}", flush=True)
-        except ClaimNotReleased as e:
-            _warn(
-                f"{e}. It is still held: release it with "
-                f"`{' '.join((*BROKER, 'release', claim.claim_id))}`"
-            )
+        held = broker.held
+        if held is None:
+            released = True  # none was made, or claim's own path released or warned of it
+        else:
+            _hold_signals()
+            try:
+                broker.release(held)
+                released = True
+                print(f"released {held}", flush=True)
+            except ClaimNotReleased as e:
+                _warn(
+                    f"{e}. It is still held: release it with "
+                    f"`{' '.join((*BROKER, 'release', held))}`"
+                )
+    if isinstance(stopped, Signalled):
+        raise stopped  # after the release or its WARNING: the process ends by the signal
     if not released:
         return 2  # after the WARNING, whatever stopped the run
     if stopped is not None:

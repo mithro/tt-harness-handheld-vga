@@ -388,12 +388,13 @@ def test_a_claim_of_another_board_loads_nothing_and_is_released(script, run_env)
     assert _run(script, run_env, cli) == 2
     assert run_env.calls == [] and cli.released == ["c-1"]
     # A broker that hands back another board's claim all the same: the guard in _cmd_run.
-    other = SimpleNamespace(
-        claim=lambda board, purpose, minutes: script.Claim(
-            "c-2", "ps1:pi7", datetime.now(UTC) + timedelta(hours=2)
-        ),
-        released=[],
-    )
+    other = SimpleNamespace(held=None, released=[])
+
+    def claim(board, purpose, minutes):
+        other.held = "c-2"
+        return script.Claim("c-2", "ps1:pi7", datetime.now(UTC) + timedelta(hours=2))
+
+    other.claim = claim
     other.release = other.released.append
     assert script._cmd_run(run_env.args, other, runner=object()) == 2
     assert run_env.calls == [] and other.released == ["c-2"]
@@ -650,14 +651,16 @@ def test_the_signal_handlers_are_restored_after_a_run(script, run_env) -> None:
     assert {sig: signal.getsignal(sig) for sig in script.HELD_SIGNALS} == before
 
 
-# A run in its own process, its load blocked, its broker a fake that writes down each call.
+# A run in its own process, its load blocked, its broker a fake that writes down each call;
+# with "slow-release", the release takes `RELEASE_S` and says when it starts and ends.
 _DRIVER = """
 import importlib.util, json, sys, time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-script_path, work, out = map(Path, sys.argv[1:4])
+script_path, work, out, mode = sys.argv[1:5]
+script_path, work, out = map(Path, (script_path, work, out))
 spec = importlib.util.spec_from_file_location("dpr", script_path)
 m = importlib.util.module_from_spec(spec)
 sys.modules["dpr"] = m
@@ -683,51 +686,123 @@ def call(args):
         expires = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
         return {"claim_id": "c-1", "board": "ps1:pi3", "expires": expires,
                 "in_use": {"verdict": "idle"}}
+    if mode == "slow-release":
+        (out / "releasing").write_text("")
+        time.sleep(RELEASE_S)
+        (out / "release-done").write_text("")
     return {"released": args[1]}
 
 
 args = SimpleNamespace(board_id="ps1:pi3", known_hosts=None, toolchain=["vivado"],
                        ids=["tt07/tt_um_tinytapeout_dvd_screensaver"])
-try:
-    code = m._cmd_run(args, m.Broker(call), runner=object())
-    (out / "result").write_text(f"returned {code}")
-except BaseException as e:
-    (out / "result").write_text(f"raised {type(e).__name__}: {e}")
-    raise
-"""
+code = m._cmd_run(args, m.Broker(call), runner=object())
+(out / "result").write_text(f"returned {code}")
+""".replace("RELEASE_S", "2.0")
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
-def test_a_signal_during_a_load_releases_the_claim_and_writes_the_error(
-    tmp_path: Path, sig
-) -> None:
+def _signalled_run(tmp_path: Path, sig, mode: str = "plain"):
+    """Run `_DRIVER`, send `sig` once its load started (and again once its release started,
+    for "slow-release"); its exit status, output and out directory."""
     driver, work, out = tmp_path / "driver.py", tmp_path / "work", tmp_path / "out"
     driver.write_text(_DRIVER)
     out.mkdir()
     proc = subprocess.Popen(
-        [sys.executable, str(driver), str(SCRIPT), str(work), str(out)],
+        [sys.executable, str(driver), str(SCRIPT), str(work), str(out), mode],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    try:
+
+    def wait_for(name: str) -> None:
         deadline = time.monotonic() + 60
-        while not (out / "loading").exists():
+        while not (out / name).exists():
             assert proc.poll() is None, proc.stdout.read().decode(errors="replace")
-            assert time.monotonic() < deadline, "the fake load never started"
-            time.sleep(0.05)
+            assert time.monotonic() < deadline, f"never {name}"
+            time.sleep(0.02)
+
+    try:
+        wait_for("loading")
         proc.send_signal(sig)
+        if mode == "slow-release":
+            wait_for("releasing")
+            proc.send_signal(sig)  # a second one, while the broker releases
+            proc.send_signal(signal.SIGINT)  # and Ctrl-C
         said = proc.communicate(timeout=30)[0].decode(errors="replace")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(10)
-    name = signal.Signals(sig).name
-    assert (out / "result").read_text() == f"raised KeyboardInterrupt: signal {name}", said
+    return proc.returncode, said, work, out
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_signal_during_a_load_releases_the_claim_then_ends_the_process_by_it(
+    tmp_path: Path, sig
+) -> None:
+    status, said, work, out = _signalled_run(tmp_path, sig)
+    assert status == -sig, said  # the process ends by that signal, not exit 1 or SIGINT
+    assert not (out / "result").exists()
     calls = json.loads((out / "calls.json").read_text())
     assert calls[-1] == ["release", "c-1"], said
     assert "released c-1" in said
     (record,) = work.rglob("run-vivado-1.json")
-    assert json.loads(record.read_text())["error"] == f"KeyboardInterrupt: signal {name}"
+    name = signal.Signals(sig).name
+    assert json.loads(record.read_text())["error"] == f"Signalled: signal {name}"
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_a_second_signal_during_the_release_does_not_stop_it(tmp_path: Path, sig) -> None:
+    status, said, _, out = _signalled_run(tmp_path, sig, "slow-release")
+    assert (out / "release-done").exists(), said
+    assert "released c-1" in said and "WARNING" not in said, said
+    assert status == -sig, said
+
+
+def test_a_signal_while_claiming_is_the_warning_then_the_signal(script, run_env, capfd) -> None:
+    def call(args):
+        raise script.Signalled(signal.SIGTERM)
+
+    with pytest.raises(script.Signalled):
+        script._claimed_run(run_env.args, script.Broker(call), None, None, [], {}, 5, "p")
+    out = capfd.readouterr()
+    assert "*** WARNING: the state of the claim of ps1:pi3 is unknown" in out.out
+    assert script.CLAIMS_COMMAND in out.out
+
+
+def test_a_claim_is_released_even_when_stopped_right_after_the_broker_answered(
+    script, run_env, monkeypatch
+) -> None:
+    class Late:  # formatting the claim's expiry: the first thing after `claim` returns
+        def __format__(self, spec):
+            raise KeyboardInterrupt
+
+    def parsed(doc, claim_id, board):
+        return script.Claim(claim_id, board, Late())
+
+    monkeypatch.setattr(script, "_parsed", parsed)
+    cli = FakeCli(script)
+    with pytest.raises(KeyboardInterrupt):
+        _run(script, run_env, cli)
+    assert cli.released == ["c-1"] and run_env.calls == []
+
+
+@pytest.mark.parametrize(
+    "broker",
+    [("sh", "-c", "kill -TERM $$", "sh"), ("sh", "-c", "exec sleep 30", "sh")],
+    ids=["killed", "timed-out"],
+)
+def test_a_broker_command_that_ends_unanswered_leaves_the_claim_unknown(
+    script, run_env, monkeypatch, capfd, broker
+) -> None:
+    monkeypatch.setattr(script, "BROKER", broker)
+    monkeypatch.setattr(script, "BROKER_TIMEOUT_S", 0.5)
+    with pytest.raises(script.ClaimStateUnknown, match="killed by SIGTERM|did not end"):
+        script.Broker().claim("ps1:pi3", "p", 30)
+    assert script._cmd_run(run_env.args, script.Broker(), runner=object()) == 2
+    out = capfd.readouterr()
+    for stream in (out.out, out.err):
+        assert "*** WARNING: the state of the claim of ps1:pi3 is unknown" in stream
+        assert script.CLAIMS_COMMAND in stream
+    assert "no claim of" not in out.out and run_env.calls == []
 
 
 @pytest.fixture
