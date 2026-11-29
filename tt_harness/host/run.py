@@ -75,6 +75,8 @@ CLOSE_WAIT_S = 10.0  # each wait for an ssh child to end: after its input closes
 JOIN_S = 10.0  # each wait for a reader thread of an ended ssh child
 SAID_JOIN_S = 5.0  # for an ended command's stderr, for its message
 RECEIVER_EXIT_S = 30.0  # `record`: for the receiver to exit after its frame (not a demo load)
+RECEIVE_SLACK_S = 30.0  # `record`: beyond its own time limit, for the receiver's report
+CONNECT_TIMEOUT_S = 15  # ssh ConnectTimeout: inside each command's own time limit
 
 SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
@@ -418,7 +420,10 @@ class SshRunner:
     """Runs each command with `ssh`, non-interactively."""
 
     def __init__(
-        self, board: Board, known_hosts: Path | None = None, connect_timeout_s: int = 15
+        self,
+        board: Board,
+        known_hosts: Path | None = None,
+        connect_timeout_s: int = CONNECT_TIMEOUT_S,
     ) -> None:
         check_board(board)
         self.board = board
@@ -768,7 +773,7 @@ def record(
         )
         meta["load_s"] = round(time.monotonic() - load_started, 2)
         meta["loader_output"] = " ".join(_text(loaded.stdout).split())[-400:]
-        meta["receiver"] = stream.expect("received", timeout_s + 30)
+        meta["receiver"] = stream.expect("received", timeout_s + RECEIVE_SLACK_S)
         meta["receiver_status"] = stream.wait(RECEIVER_EXIT_S)
         meta["receive_s"] = round(time.monotonic() - load_started, 2)
         data = parse_sent(_must(runner, ["python3", script, "send", remote_out], "fetching").stdout)

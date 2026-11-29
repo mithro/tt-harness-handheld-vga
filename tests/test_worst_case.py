@@ -9,6 +9,7 @@ a wait is given a literal number instead of a named limit."""
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import re
 import sys
@@ -17,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import time_census
 
 from tt_harness.boards import arty_demo
 from tt_harness.host import demo_console as dc
@@ -72,8 +74,13 @@ def test_the_gamepad_figure_and_the_load_figure(script) -> None:
     assert script.load_worst_s(script.GAMEPAD, prepared) == plain + script.gamepad_worst_s(window)
 
 
-# The census: every module-level time constant (`*_S`, `*_MS`) of the modules a load runs
-# through, as counted in a figure, or not part of a load (and why).
+# The census (`time_census`, an AST scan): every value a load waits on, in `run.py`,
+# `demo_console.py` and the pool script's load path, is a named constant, never a literal;
+# and every such constant, with every module-level time constant (`*_S`, `*_MS`) of the two
+# modules, is counted in a figure or named here as not part of a load (and why).
+HOST = ROOT / "tt_harness" / "host"
+SOURCES = {"run": HOST / "run.py", "demo_console": HOST / "demo_console.py", "script": SCRIPT}
+LOAD_PATH = frozenset({"run_one", "gamepad_check", "_run_claimed"})  # the script's
 COUNTED = {
     "run": {
         "COMMAND_TIMEOUT_S",
@@ -96,32 +103,86 @@ COUNTED = {
         "MODE_POLL_S",
         "MODE_WORST_S",
     },
+    "script": {"COMMAND_TIMEOUT_S", "GAMEPAD_POLL_S", "STEP_SETTLE_MS"},
 }
 NOT_A_LOAD = {
     "run": {
         "ACTIVE_WINDOW_S": "how recent a terminal's use counts as use, not a wait",
         "IDLE_TIMEOUT_S": "`record`'s frame receiver, not a demo load",
         "RECEIVER_EXIT_S": "`record`'s frame receiver, not a demo load",
+        "RECEIVE_SLACK_S": "`record`'s frame receiver, not a demo load",
+        "CONNECT_TIMEOUT_S": "ssh's connect, inside each command's own time limit",
     },
     "demo_console": {},
+    "script": {},
 }
-_CONSTANT = re.compile(r"^([A-Z][A-Z0-9_]*_(?:S|MS))\b\s*[:=]", re.MULTILINE)
-_LITERAL_WAIT = re.compile(r"\.(?:wait|join)\(\s*\d|sleep\(\s*\d|timeout(?:_s)?=\s*\d")
+_CONSTANT = re.compile(r"[A-Z][A-Z0-9_]*_(?:S|MS)")
+
+
+def _census(name: str, source: str | None = None) -> time_census.Census:
+    texts = {k: p.read_text() for k, p in SOURCES.items()}
+    if source is not None:
+        texts[name] = source
+    positions = time_census.time_positions([ast.parse(t) for t in texts.values()])
+    return time_census.census(texts[name], positions, LOAD_PATH if name == "script" else None)
+
+
+def _known(name: str) -> set[str]:
+    return COUNTED[name] | set(NOT_A_LOAD[name])
+
+
+@pytest.mark.parametrize("name", ["run", "demo_console", "script"])
+def test_every_wait_is_on_a_named_limit_counted_or_named_as_not_part_of_a_load(name) -> None:
+    found = _census(name)
+    assert found.literals == [], f"{name}: a wait on a literal, not a named limit"
+    everywhere = set().union(*(_known(k) for k in COUNTED))
+    assert found.names <= everywhere, (
+        f"{name}: waits on {sorted(found.names - everywhere)}, in no worst-case figure"
+    )
 
 
 @pytest.mark.parametrize("name", ["run", "demo_console"])
-def test_every_time_limit_is_counted_or_named_as_not_part_of_a_load(name: str) -> None:
-    text = (ROOT / "tt_harness" / "host" / f"{name}.py").read_text()
-    found = set(_CONSTANT.findall(text))
-    assert found == COUNTED[name] | set(NOT_A_LOAD[name]), (
+def test_every_time_constant_is_counted_or_named_as_not_part_of_a_load(name: str) -> None:
+    tree = ast.parse(SOURCES[name].read_text())
+    found = {
+        t.id
+        for node in tree.body
+        if isinstance(node, ast.Assign | ast.AnnAssign)
+        for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(t, ast.Name) and _CONSTANT.fullmatch(t.id)
+    }
+    assert found == _known(name), (
         f"{name}.py: a time constant is neither in its worst-case figure nor named as not "
-        f"part of a load: {sorted(found ^ (COUNTED[name] | set(NOT_A_LOAD[name])))}"
+        f"part of a load: {sorted(found ^ _known(name))}"
     )
-    assert _LITERAL_WAIT.findall(text) == [], f"{name}.py waits on a literal, not a named limit"
 
 
-def test_the_gamepad_check_waits_only_on_named_limits(script) -> None:
-    text = SCRIPT.read_text()
-    body = text[text.index("def gamepad_check(") : text.index("def gamepad_worst_s(")]
-    assert _LITERAL_WAIT.findall(body) == []
-    assert "sleep(GAMEPAD_POLL_S)" in body and "fb_timeout_s(" in body
+@pytest.mark.parametrize(
+    ("name", "old", "new"),
+    [
+        ("run", "self._proc.wait(CLOSE_WAIT_S)", "self._proc.wait(10)"),
+        ("run", "t.join(JOIN_S)", "t.join(JOIN_S + 5)"),
+        ("run", "timeout=LOAD_TIMEOUT_S", "timeout=180"),
+        ("run", "connect_timeout_s: int = CONNECT_TIMEOUT_S", "connect_timeout_s: int = 15"),
+        ("demo_console", "time.sleep(MODE_POLL_S)", "time.sleep(0.1)"),
+        ("demo_console", "console.mode(COMMAND_TIMEOUT_S)", "console.mode(10)"),
+        (
+            "script",
+            "give_up = time.monotonic() + wait_s",
+            "give_up = time.monotonic() + wait_s + 2",
+        ),
+        ("script", "time.sleep(GAMEPAD_POLL_S)", "time.sleep(0.5)"),
+    ],
+)
+def test_an_inlined_literal_fails_the_census(name: str, old: str, new: str) -> None:
+    text = SOURCES[name].read_text()
+    assert old in text
+    assert _census(name, text.replace(old, new, 1)).literals != []
+
+
+def test_an_uncounted_constant_fails_the_census() -> None:
+    text = SOURCES["demo_console"].read_text()
+    old = "console.mode(COMMAND_TIMEOUT_S)"
+    found = _census("demo_console", text.replace(old, "console.mode(NEW_LIMIT_S)", 1))
+    assert "NEW_LIMIT_S" in found.names
+    assert not found.names <= set().union(*(_known(k) for k in COUNTED))
