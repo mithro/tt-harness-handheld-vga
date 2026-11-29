@@ -9,6 +9,8 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -166,9 +168,10 @@ def test_the_vivado_flow_calls_every_gate(tmp_path: Path, monkeypatch, achieved)
 
 
 DEMO_STOPPED = Path(__file__).parent / "data" / "demo_build" / "tt07-dvd-screensaver-0.json"
+GIT = shutil.which("git") or "git"
 
 
-def _identity(project, sources, text, board, toolchain, atspeed_clocks) -> dict:
+def _identity(project, sources, text, board, toolchain, atspeed_clocks, *, jobs) -> dict:
     """A stand-in for `demo_build.build_identity` (which asks the real tools their versions)."""
     return {
         "project": project.id,
@@ -177,11 +180,18 @@ def _identity(project, sources, text, board, toolchain, atspeed_clocks) -> dict:
         "toolchain": toolchain,
         "part": demo_build.arty_demo.PARTS[toolchain],
         "atspeed_clocks": atspeed_clocks,
+        "jobs": jobs,
     }
 
 
 def _stopped_build(
-    tmp_path: Path, monkeypatch, toolchain: str, readback, calls: Calls, demo: Path = DEMO_STOPPED
+    tmp_path: Path,
+    monkeypatch,
+    toolchain: str,
+    readback,
+    calls: Calls,
+    demo: Path = DEMO_STOPPED,
+    timing: dict | None = None,
 ):
     """`demo_build.build` of a stopped-clock design with the flow, the pre-screen, the
     generator and the identity replaced; the bitstream gate (recorded in `calls`) writes
@@ -204,7 +214,7 @@ def _stopped_build(
     )
     monkeypatch.setattr(demo_build.arty_demo, "generate", lambda *a: gen)
     monkeypatch.setattr(demo_build.core, "achieved_clock", lambda slot: (0, 1))
-    found = demo_build.FlowResult({}, {}, (), {}, readback)
+    found = demo_build.FlowResult(timing or {}, {}, (), {}, readback)
 
     def flow(job):
         calls.names.append("flow")
@@ -259,6 +269,27 @@ def test_the_build_releases_the_bitstream_only_through_its_gate(
 
 
 @pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
+@pytest.mark.parametrize("root", [True, False], ids=["derived clock", "no derived clock"])
+def test_an_openxc7_build_with_a_derived_clock_records_its_limitation(
+    tmp_path: Path, monkeypatch, toolchain: str, root: bool
+) -> None:
+    domain = demo_build.TimingDomain(25.0, 30.0, True, "clock")
+    timing = {"project": domain}
+    if root:
+        timing["project_clk0"] = dataclasses.replace(domain, root_kind="register")
+    calls = Calls(monkeypatch)
+    result = _stopped_build(tmp_path, monkeypatch, toolchain, None, calls, timing=timing)
+    record = json.loads(demo_build.record_path(result.bitstream.parent).read_text())
+    expected = root and toolchain == "openxc7"  # Vivado times the root's generated clock
+    assert (demo_build.LIMIT_DERIVED_CLOCK in result.limitations) == expected
+    assert (demo_build.LIMIT_DERIVED_CLOCK in record["limitations"]) == expected
+    assert demo_build.LIMIT_DERIVED_CLOCK == (
+        "openXC7: derived clock on general routing: root insertion delay and skew not included "
+        "in the family-path budget; hold not checked"
+    )
+
+
+@pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
 def test_a_second_build_with_the_same_identity_builds_nothing(
     tmp_path: Path, monkeypatch, toolchain: str
 ) -> None:
@@ -296,7 +327,7 @@ def test_a_different_identity_or_a_changed_build_builds_again(
         monkeypatch.setattr(
             demo_build,
             "build_identity",
-            lambda *a: {**_identity(*a), "tool_versions": {"vivado": "Vivado v2099.1"}},
+            lambda *a, **k: {**_identity(*a, **k), "tool_versions": {"vivado": "Vivado v2099.1"}},
         )
         found = demo_build.FlowResult({}, {}, (), {}, None)
         monkeypatch.setitem(
@@ -321,22 +352,65 @@ def test_a_different_identity_or_a_changed_build_builds_again(
     assert again.bitstream.read_bytes() == b"bits"
 
 
-def test_the_identity_hashes_the_harness_but_not_its_run_side(tmp_path: Path) -> None:
-    root = tmp_path / "pkg"
+def _vcs(cwd: Path, *args: str) -> None:
+    subprocess.run([GIT, "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+def _repo(top: Path) -> Path:
+    """A checkout at `top` with `pkg/host/run.py` and `pkg/core/slot.py` tracked and caches
+    ignored; `pkg` is the tree hashed."""
+    top.mkdir(parents=True, exist_ok=True)
+    _vcs(top, "init", "-q")
+    (top / ".gitignore").write_text("__pycache__/\n")
+    root = top / "pkg"
     (root / "host").mkdir(parents=True)
-    (root / "core").mkdir()
-    (root / "core" / "__pycache__").mkdir()
+    (root / "core" / "__pycache__").mkdir(parents=True)
     (root / "host" / "run.py").write_text("a")
     (root / "core" / "slot.py").write_text("b")
+    _vcs(top, "add", ".gitignore", "pkg")
+    return root
+
+
+def test_the_identity_hashes_the_harness_but_not_its_run_side(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
     base = demo_build.tree_sha256(root, demo_build.RUN_SIDE)
     (root / "host" / "run.py").write_text("changed")
-    (root / "core" / "__pycache__" / "slot.pyc").write_bytes(b"cache")
+    (root / "core" / "__pycache__" / "slot.pyc").write_bytes(b"cache")  # ignored
     assert demo_build.tree_sha256(root, demo_build.RUN_SIDE) == base
-    (root / "core" / "slot.py").write_text("changed")
+    (root / "core" / "slot.py").write_text("changed")  # tracked: hashed as it is on disk
     assert demo_build.tree_sha256(root, demo_build.RUN_SIDE) != base
     assert demo_build.tree_sha256(root) != demo_build.tree_sha256(root, demo_build.RUN_SIDE)
     # The run side is the host side of a run, and the build does not reach it.
     assert demo_build.RUN_SIDE == ("host",)
+
+
+def test_the_identity_refuses_a_stray_file_and_a_tree_outside_a_checkout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = _repo(tmp_path / "repo")
+    (root / "core" / "new.py").write_text("untracked")  # neither tracked nor ignored
+    with pytest.raises(demo_build.IdentityError, match=r"neither tracks nor ignores.*core/new"):
+        demo_build.tree_sha256(root)
+    (root / "core" / "new.py").unlink()
+    (root / "host" / "scratch.py").write_text("untracked, on the run side")
+    demo_build.tree_sha256(root, demo_build.RUN_SIDE)  # the run side is left out
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "a.py").write_text("a")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    with pytest.raises(demo_build.IdentityError, match="is not in a git checkout"):
+        demo_build.tree_sha256(plain)
+
+
+def test_the_identity_has_the_openxc7_chip_database(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(demo_build, "CHIPDB", tmp_path)
+    part = demo_build.arty_demo.PARTS["openxc7"]
+    (tmp_path / f"{part}.bin").write_bytes(b"chipdb")
+    assert demo_build.chipdb_sha256("openxc7", part) == hashlib.sha256(b"chipdb").hexdigest()
+    assert demo_build.chipdb_sha256("vivado", demo_build.arty_demo.PARTS["vivado"]) is None
+    (tmp_path / f"{part}.bin").unlink()
+    with pytest.raises(FileNotFoundError, match="no nextpnr-xilinx chip database"):
+        demo_build.chipdb_sha256("openxc7", part)
 
 
 def test_the_identity_names_everything_the_bitstream_is_made_from(
@@ -351,7 +425,10 @@ def test_the_identity_names_everything_the_bitstream_is_made_from(
         id="tt07/tt_um_x", repo="https://example.invalid/x", commit="1" * 40, patch=None
     )
     sources = SimpleNamespace(project=project, root=tmp_path, files=(src / "a.v",))
-    identity = demo_build.build_identity(project, sources, b"{}", "arty", "vivado", 6_000_000)
+    identity = demo_build.build_identity(
+        project, sources, b"{}", "arty", "vivado", 6_000_000, jobs=7
+    )
+    assert identity["jobs"] == 7 and identity["chipdb_sha256"] is None
     assert identity["inputs"] == {"src/a.v": hashlib.sha256(b"module a; endmodule\n").hexdigest()}
     assert identity["demo_json_sha256"] == hashlib.sha256(b"{}").hexdigest()
     assert identity["tool_versions"] == {"vivado": "v", "riscv-gcc": "gcc 14.2.0"}

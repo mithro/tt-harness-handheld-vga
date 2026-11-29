@@ -370,7 +370,7 @@ def existing_build(project_id: str, toolchain: str) -> demo_build.DemoBuildResul
     text = demo_json(project_id).read_bytes()
     ref = verdict.load_reference(verdict.default_reference_dir(), project_id)
     identity = demo_build.build_identity(
-        sources.project, sources, text, BOARD, toolchain, ref.clocks
+        sources.project, sources, text, BOARD, toolchain, ref.clocks, jobs=JOBS
     )
     found = demo_build.reusable(build_dir(project_id, toolchain), identity)
     if found is None:

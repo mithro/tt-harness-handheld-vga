@@ -184,6 +184,10 @@ LIMIT_ASYNC_REG = (
     "openXC7: ASYNC_REG is not passed to nextpnr-xilinx, which does not place synchroniser "
     "flops together"
 )
+LIMIT_DERIVED_CLOCK = (
+    "openXC7: derived clock on general routing: root insertion delay and skew not included in "
+    "the family-path budget; hold not checked"
+)
 LIMIT_STOPPED_CLOCK = (
     "clock_hz 0: the 0.1% project clock check does not apply (the project clock is stopped: "
     "no MMCM)"
@@ -1399,22 +1403,54 @@ PYTHONDATA_PREFIX = "pythondata-"
 
 
 def tree_sha256(root: Path, skip: tuple[str, ...] = ()) -> str:
-    """SHA-256 over every file under `root` (Python caches and the top-level directories in
-    `skip` left out), as `tt_harness.build.flow_sha256` hashes the package: for each, in the
-    order of its path relative to `root`, the path, a NUL, its length in decimal, a NUL and
-    its bytes."""
+    """SHA-256 over the files git tracks under `root` (the top-level directories in `skip`
+    left out), as `tt_harness.build.flow_sha256` hashes the package: for each, in the order
+    of its path relative to `root`, the path, a NUL, its length in decimal, a NUL and its
+    bytes as they are on disk. `IdentityError` when `root` is not in a git checkout, or holds
+    a file git neither tracks nor ignores (a source the identity would leave out)."""
+
+    def listed(*args: str) -> list[str]:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z", *args],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except OSError as e:
+            raise IdentityError(f"cannot list the files of {root}: {e}") from e
+        if done.returncode != 0:
+            said = " ".join(done.stderr.decode(errors="replace").split())[-300:]
+            raise IdentityError(f"{root} is not in a git checkout: {said}")
+        names = [n for n in done.stdout.decode().split("\0") if n]
+        return [n for n in names if n.split("/")[0] not in skip]
+
+    stray = listed("--others", "--exclude-standard")
+    if stray:
+        raise IdentityError(
+            f"{root} holds files git neither tracks nor ignores, which the build identity "
+            f"would leave out: {', '.join(sorted(stray)[:10])}"
+        )
     digest = hashlib.sha256()
-    files = sorted(
-        (p.relative_to(root).as_posix(), p)
-        for p in Path(root).rglob("*")
-        if p.is_file()
-        and "__pycache__" not in p.relative_to(root).parts
-        and p.relative_to(root).parts[0] not in skip
-    )
-    for rel, path in files:
-        data = path.read_bytes()
+    for rel in sorted(listed()):
+        data = (Path(root) / rel).read_bytes()
         digest.update(f"{rel}\0{len(data)}\0".encode() + data)
     return digest.hexdigest()
+
+
+class IdentityError(RuntimeError):
+    """The build identity cannot be computed as defined."""
+
+
+def chipdb_sha256(toolchain: str, part: str) -> str | None:
+    """The SHA-256 of the chip database nextpnr-xilinx reads for `part` (openXC7), None for
+    Vivado; `FileNotFoundError` when it is missing."""
+    if toolchain != "openxc7":
+        return None
+    chipdb = CHIPDB / f"{part}.bin"
+    if not chipdb.is_file():
+        raise FileNotFoundError(f"no nextpnr-xilinx chip database {chipdb}")
+    return _sha256(chipdb)
 
 
 def riscv_gcc_version() -> str:
@@ -1447,10 +1483,13 @@ def build_identity(
     board: str,
     toolchain: str,
     atspeed_clocks: int,
+    *,
+    jobs: int,
 ) -> dict:
     """Everything that decides a demo bitstream: the project (id, repo, commit, patch and the
     SHA-256 of every source file), `demo.json`, the board, toolchain and part, N of the boot
-    at-speed check, the harness (`tree_sha256` of `tt_harness` without `RUN_SIDE`, and of
+    at-speed check, the tools' thread count (`jobs`: nextpnr's OMP_NUM_THREADS, Vivado's
+    maxThreads), openXC7's chip database (`chipdb_sha256`), the harness (`tree_sha256` of `tt_harness` without `RUN_SIDE`, and of
     `firmware/`), the tools' versions (the flow's and the RISC-V GCC's) and the gateware
     packages'. `build` records it and reuses a build only when it is equal."""
     patch = project.patch
@@ -1465,6 +1504,8 @@ def build_identity(
         "toolchain": toolchain,
         "part": BOARDS[board].PARTS[toolchain],
         "atspeed_clocks": atspeed_clocks,
+        "jobs": jobs,
+        "chipdb_sha256": chipdb_sha256(toolchain, BOARDS[board].PARTS[toolchain]),
         "tt_harness_version": __version__,
         "flow_sha256": tree_sha256(compare_build.FLOW_ROOT, RUN_SIDE),
         "firmware_sources_sha256": tree_sha256(firmware.FIRMWARE_DIR),
@@ -1558,7 +1599,7 @@ def build(
     if project.id != project_id:
         raise ValueError(f"sources are for {project.id}, not {project_id}")
     entry = core.demo_entry(text, project.shuttle)  # DemoError: before anything is built
-    identity = build_identity(project, sources, text, board, toolchain, atspeed_clocks)
+    identity = build_identity(project, sources, text, board, toolchain, atspeed_clocks, jobs=jobs)
     if (found := reusable(out_dir, identity)) is not None:
         return found
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1622,6 +1663,8 @@ def build(
             LIMIT_NO_DSP,
             LIMIT_ASYNC_REG,
         ]
+        if any(d.root_kind is not None for d in timing.values()):
+            limitations.append(LIMIT_DERIVED_CLOCK)
     with log.open("a") as f:
         for name, d in sorted(timing.items()):
             f.write(f"tt-harness timing: {name}: {d}\n")
