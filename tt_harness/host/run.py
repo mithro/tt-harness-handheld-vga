@@ -521,23 +521,57 @@ def board_activity(board: Board, runner: Runner | None = None) -> Activity:
     """
     check_board(board)
     runner = runner or SshRunner(board)
-    argv = _checked(["python3", "-", "probe", board.uart])
     try:
-        result = runner.run(argv, input=REMOTE_SCRIPT.read_bytes(), timeout=COMMAND_TIMEOUT_S)
+        return judge(probe_host(board, runner))
     except RunError as e:
         return Activity(True, (f"the activity check failed: {e}",))
-    if result.returncode != 0:
-        said = " ".join((_text(result.stderr) + _text(result.stdout)).split())[-300:]
-        return Activity(
-            True, (f"the activity check failed with status {result.returncode}: {said}",)
-        )
-    probe = _marked(result.stdout, "probe")
-    try:
-        if probe is None:
-            raise KeyError("no probe line")
-        return judge(probe)
     except (KeyError, TypeError, ValueError) as e:
         return Activity(True, (f"the activity check gave no usable answer ({e!r})",))
+
+
+def probe_host(board: Board, runner: Runner) -> dict:
+    """The board host's `board_host.probe` document; `RunError` when it cannot be had."""
+    argv = _checked(["python3", "-", "probe", board.uart])
+    result = runner.run(argv, input=REMOTE_SCRIPT.read_bytes(), timeout=COMMAND_TIMEOUT_S)
+    if result.returncode != 0:
+        said = " ".join((_text(result.stderr) + _text(result.stdout)).split())[-300:]
+        raise RunError(f"the probe failed with status {result.returncode}: {said}")
+    probe = _marked(result.stdout, "probe")
+    if probe is None:
+        raise RunError("the probe printed no probe line")
+    return probe
+
+
+RELAY_EXIT_S = 20.0  # for our console relay to exit and free the UART after a session
+RELAY_POLL_S = 1.0
+
+
+def wait_relay_gone(board: Board, runner: Runner, pid: int) -> None:
+    """After a session: wait until our console relay (`pid`, from its `listening` line) has
+    exited and no process holds the UART, so that the next activity check can never see our
+    own relay as "busy". Half way through `RELAY_EXIT_S` a relay still running is sent
+    SIGTERM; one still running at the end is `RunError`. A UART still held at the end by a
+    process that is not ours is left for the activity check, which then says who holds it."""
+    deadline = time.monotonic() + RELAY_EXIT_S
+    asked = False
+    while True:
+        alive = runner.run(["kill", "-0", str(pid)], timeout=COMMAND_TIMEOUT_S).returncode == 0
+        holders = [] if alive else _uart_holders(probe_host(board, runner))
+        if not alive and not holders:
+            return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            if alive:
+                raise RunError(f"our console relay (pid {pid}) on the board host did not exit")
+            return  # not ours: the activity check reports them
+        if alive and not asked and left < RELAY_EXIT_S / 2:
+            runner.run(["kill", str(pid)], timeout=COMMAND_TIMEOUT_S)
+            asked = True
+        time.sleep(RELAY_POLL_S)
+
+
+def _uart_holders(probe: dict) -> list[int]:
+    return [p["pid"] for p in probe["processes"] if any(" open" in w for w in p["why"])]
 
 
 # one recording ------------------------------------------------------------------------
@@ -728,6 +762,8 @@ class _Listening:
             buf += chunk
         end = buf.find(b"\n", at)
         self.listening = json.loads(bytes(buf[at + len(_LISTENING) : end]))
+        if type(self.listening.get("pid")) is not int:
+            raise RunError(f"the console relay's listening line has no pid: {self.listening!r}")
         self.rest = bytes(buf[end + 1 :])
 
     def write(self, data: bytes) -> None:
@@ -747,7 +783,8 @@ def demo_session(
     directory with `board_host.py` and the bitstream; the console relay (`board_host.py
     console`) is started and listening before the bitstream is loaded, so the boot report is
     not missed; on leaving, the directory is removed whatever happened (which also stops the
-    relay).
+    relay), and `wait_relay_gone` waits until the relay has exited and the UART is free, so
+    that the next session's activity check never sees this one's relay.
     """
     check_board(board)
     bits = Path(build.bitstream).read_bytes()
@@ -761,6 +798,7 @@ def demo_session(
     script = f"{remote}/{REMOTE_SCRIPT.name}"
     remote_bits = f"{remote}/{build.bitstream.name}"
     duplex = None
+    transport = None
     failed = True
     _must(runner, ["mkdir", "-m", "700", remote], f"creating {remote}")
     try:
@@ -789,6 +827,8 @@ def demo_session(
             duplex.close()
         try:
             _must(runner, ["rm", "-rf", "--", remote], f"removing {remote} from the board host")
+            if transport is not None:
+                wait_relay_gone(board, runner, transport.listening["pid"])
         except RunError as e:
             if not failed:
                 raise

@@ -377,13 +377,14 @@ class FakeDuplex:
         if not self.started:
             self.started = True
             self.host.events.append(("expect", "listening"))
-            listening = {"uart": UART, "baud": 115200, "stale_bytes": 0}
+            listening = {"uart": UART, "baud": 115200, "stale_bytes": 0, "pid": self.host.relay_pid}
             return BANNER + f"TTHR listening {json.dumps(listening)}\n".encode()
         return self.host.firmware.read(timeout_s) if self.host.loaded else b""
 
     def close(self) -> None:
         self.host.events.append(("close",))
         self.closed = True
+        self.host.relay_closed()
 
 
 class DemoHost(FakeHost):
@@ -394,6 +395,7 @@ class DemoHost(FakeHost):
     def duplex(self, argv):
         argv = list(argv)
         self.events.append(("duplex", argv))
+        self.relay_started()
         return FakeDuplex(self, argv)
 
 
@@ -436,6 +438,59 @@ def test_a_demo_session_cleans_up_when_its_body_fails(tmp_path: Path) -> None:
     ):
         raise RuntimeError("body failed")
     assert ("close",) in host.events and host.dirs == set()
+
+
+def _session_ends(host: DemoHost, tmp_path: Path) -> None:
+    with run.demo_session(build_result(tmp_path), BOARD, runner=host):
+        pass
+
+
+def test_a_session_ends_only_once_its_relay_has_exited_and_the_uart_is_free(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    # The relay is still running for three checks after its session closed it, holding
+    # the UART: the session waits, it does not end with our own relay on the UART.
+    host = DemoHost(FakeFirmware())
+    host.relay_lingers, host.relay_holds_uart = 3, True
+    _session_ends(host, tmp_path)
+    assert not host.relay_alive
+    checks = [e for e in host.events if e[0] == "run" and e[1][0] == "kill"]
+    assert [c[1] for c in checks] == [["kill", "-0", "4242"]] * 4  # alive x3, then gone
+    # The next load's activity check therefore sees no process of ours: not busy.
+    assert not run.board_activity(BOARD, host).busy
+
+
+def test_a_relay_that_does_not_exit_is_stopped_then_reported(tmp_path: Path, monkeypatch) -> None:
+    clock = iter(range(10_000))
+    monkeypatch.setattr(run.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    host = DemoHost(FakeFirmware())
+    host.relay_lingers = None  # until it is killed
+    _session_ends(host, tmp_path)
+    assert ("run", ["kill", "4242"]) in host.events and not host.relay_alive
+
+    host = DemoHost(FakeFirmware())
+    host.relay_lingers = None
+    real_run = host.run
+
+    def deaf(argv, **kw):  # a relay that ignores SIGTERM
+        if list(argv)[:1] == ["kill"] and list(argv)[1] != "-0":
+            host.events.append(("run", list(argv)))
+            return run.Result(0, b"", b"")
+        return real_run(argv, **kw)
+
+    host.run = deaf
+    with pytest.raises(run.RunError, match=r"our console relay \(pid 4242\) .* did not exit"):
+        _session_ends(host, tmp_path)
+
+
+def test_a_relay_line_without_a_pid_is_refused(tmp_path: Path) -> None:
+    host = DemoHost(FakeFirmware())
+    host.relay_pid = "4242"  # not a number
+    with pytest.raises(run.RunError, match="no pid"):
+        _session_ends(host, tmp_path)
+    assert host.dirs == set()
 
 
 def test_run_demo_refuses_a_busy_board(tmp_path: Path) -> None:

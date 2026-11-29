@@ -315,7 +315,12 @@ def _cmd_console(args: argparse.Namespace) -> int:
         time.sleep(0.2)
         stale = port.in_waiting
         port.reset_input_buffer()
-        say("listening", {"uart": args.uart, "baud": port.baudrate, "stale_bytes": stale})
+        # The pid: the runner waits for this process to have exited (and the UART to be
+        # free) before its next activity check, so that this relay never reads as "busy".
+        say(
+            "listening",
+            {"uart": args.uart, "baud": port.baudrate, "stale_bytes": stale, "pid": os.getpid()},
+        )
         stdout = sys.stdout.buffer
 
         def out(data: bytes) -> None:

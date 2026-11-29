@@ -100,6 +100,19 @@ class FakeHost:
         self.receiver_rc = 0
         self.corrupt_fetch = False
         self.streams: list[FakeStream] = []
+        # The console relay (a duplex): its pid, whether it runs, and how many `kill -0`
+        # checks it still answers after its session closed it (None: until it is killed).
+        self.relay_pid = 4242
+        self.relay_alive = False
+        self.relay_lingers: int | None = 0
+        self.relay_holds_uart = False  # the probe lists it as holding the UART while alive
+
+    def relay_started(self) -> None:
+        self.relay_alive = True
+
+    def relay_closed(self) -> None:
+        if self.relay_lingers == 0:
+            self.relay_alive = False
 
     def start(self, argv):
         argv = list(argv)
@@ -114,7 +127,26 @@ class FakeHost:
         rc = 0
         if argv[:3] == ["python3", "-", "probe"]:
             assert input == run.REMOTE_SCRIPT.read_bytes()
-            out = line("probe", self.probe)
+            doc = self.probe
+            if self.relay_alive and self.relay_holds_uart:
+                relay = {
+                    "pid": self.relay_pid,
+                    "user": "pi",
+                    "args": "python3 board_host.py console",
+                    "why": [f"has {doc['uart_device']} open"],
+                }
+                doc = {**doc, "processes": [*doc["processes"], relay]}
+            out = line("probe", doc)
+        elif argv[0] == "kill":
+            assert argv[-1] == str(self.relay_pid), argv
+            if argv[1] == "-0":
+                rc = 0 if self.relay_alive else 1
+                if self.relay_alive and self.relay_lingers:
+                    self.relay_lingers -= 1
+                    if self.relay_lingers == 0:
+                        self.relay_alive = False
+            else:  # SIGTERM
+                self.relay_alive = False
         elif argv[0] == "mkdir":
             assert argv[-1] not in self.dirs
             self.dirs.add(argv[-1])
