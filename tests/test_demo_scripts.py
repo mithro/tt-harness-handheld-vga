@@ -110,6 +110,19 @@ def test_the_prepack_script_refuses_an_unconstrained_clock_net() -> None:
         _run(ctx, 25.174825174825173)
 
 
+def test_only_the_sys_dividers_buffer_is_sys() -> None:
+    # A flip-flop driving another global clock buffer is not sys: refused, not named sys.
+    ctx, _nets = _dvd(running=True)
+    _buffer(ctx, "other_bufg", "BUFG", ctx.cell("other_div", "FDRE"), "other_clk")
+    with pytest.raises(RuntimeError, match="other_bufg is driven by a FDRE"):
+        _run(ctx, 25.174825174825173)
+    # The sys buffer is found by its name; its line names it.
+    ctx, _nets = _dvd(running=True)
+    printed = _run(ctx, 25.174825174825173)
+    assert any("domain sys net 'VexRiscv.clk'" in ln and "buffer sys_bufg" in ln for ln in printed)
+    assert demo_scripts.arty_demo.SYS_BUFG == "sys_bufg"
+
+
 def _derived(ctx: Ctx, clock: Net, falling_user: bool = False) -> Net:
     """dottee's clock: `vsync_reg` on `clock`, whose output clocks two flops."""
     root = ctx.cell("vsync_reg", "FDRE")

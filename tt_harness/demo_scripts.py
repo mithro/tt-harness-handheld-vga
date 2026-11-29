@@ -37,6 +37,7 @@ _PREPACK_HEAD = """\
 OSC_MHZ = {osc_mhz!r}
 SYS_MHZ = {sys_mhz!r}
 PROJECT_MHZ = {project_mhz!r}
+SYS_BUFG = {sys_bufg!r}  # the sys divider's clock buffer
 BUFFERS = {{"BUFG": "I", "BUFGCE": "I", "BUFGCTRL": "I0"}}
 CLOCK_PINS = ("C", "CLK", "WCLK", "CLKARDCLK", "CLKBWRCLK", "G")
 # Each clock pin's inversion parameter, for the edge a cell is clocked on.
@@ -71,7 +72,11 @@ for name, cell in ctx.cells:
         domain, mhz = "project", PROJECT_MHZ
         if cell.type == "BUFGCE":
             PROJECT_NET = out_net.name
-    elif driver.type in ("FDRE", "FDSE", "FDCE", "FDPE"):
+    elif driver.type in ("FDRE", "FDSE", "FDCE", "FDPE") and name == SYS_BUFG:
+        # The sys divider's buffer, by its name (`arty_demo.SYS_BUFG`): no other flip-flop
+        # may drive a global clock buffer.
+        if SYS_NET is not None:
+            raise RuntimeError(f"tt-harness: a second sys clock buffer {{name}}")
         domain, mhz = "sys", SYS_MHZ
         SYS_NET = out_net.name
     else:
@@ -152,7 +157,7 @@ for index, net in enumerate(project_nets):
           f"{{' half-cycle' if half else ''}})")
 """
 
-PREPACK = _PREPACK_HEAD.replace(
+PREPACK = _PREPACK_HEAD.replace("{sys_bufg!r}", repr(arty_demo.SYS_BUFG)).replace(
     "{roots}",
     project_clocks.nextpnr_roots("project", "PROJECT_NET", "sys", "SYS_NET")
     .replace("{", "{{")
