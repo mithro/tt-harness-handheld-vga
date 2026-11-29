@@ -303,6 +303,27 @@ class _SshStream:
             self._proc.stdout.close()
 
 
+class LoginSkip:
+    """A remote command's raw output stream with everything up to its start marker (what
+    the login printed) dropped: `feed` gives back the bytes after the marker, and nothing
+    until it has been seen, however the stream is split."""
+
+    def __init__(self, markers: Markers) -> None:
+        self._lead = markers.start + b"\n"
+        self._head: bytes | None = b""  # None once the marker has passed
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self._head is None:
+            return chunk
+        self._head += chunk
+        at = self._head.find(self._lead)
+        if at < 0:
+            self._head = self._head[-len(self._lead) :]  # a marker split across chunks
+            return b""
+        rest, self._head = self._head[at + len(self._lead) :], None
+        return rest
+
+
 class _SshDuplex:
     """`Duplex` over OpenSSH: stdin and stdout are pipes of raw bytes; stderr is kept apart
     (an OpenSSH warning must not land among the bytes) and reported when the output ends."""
@@ -324,18 +345,10 @@ class _SshDuplex:
 
     def _pump(self) -> None:
         fd = self._proc.stdout.fileno()
-        lead = self._markers.start + b"\n"
-        head = b""  # until the start marker: what the login printed, never passed on
+        skip = LoginSkip(self._markers)
         while chunk := os.read(fd, 65536):
-            if head is not None:
-                head += chunk
-                at = head.find(lead)
-                if at < 0:
-                    head = head[-len(lead) :]
-                    continue
-                chunk, head = head[at + len(lead) :], None
-            if chunk:
-                self._chunks.put(chunk)
+            if passed := skip.feed(chunk):
+                self._chunks.put(passed)
         self._chunks.put(None)
 
     def _drain(self) -> None:
