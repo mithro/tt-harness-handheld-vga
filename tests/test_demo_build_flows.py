@@ -289,6 +289,11 @@ def test_an_openxc7_build_with_a_derived_clock_records_its_limitation(
     )
 
 
+def test_the_cdc_doc_quotes_the_derived_clock_limitation_exactly() -> None:
+    doc = Path(__file__).resolve().parent.parent / "docs" / "cdc-constraints.md"
+    assert f'"{demo_build.LIMIT_DERIVED_CLOCK}"' in " ".join(doc.read_text().split())
+
+
 @pytest.mark.parametrize("toolchain", demo_build.TOOLCHAINS)
 def test_a_second_build_with_the_same_identity_builds_nothing(
     tmp_path: Path, monkeypatch, toolchain: str

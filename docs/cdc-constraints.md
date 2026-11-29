@@ -42,10 +42,10 @@ marks; neither keeps a second list of names.
       `-divide_by 1` for a `derived` one) and `project_clocks.vivado_constraints`' bounds;
     - in openXC7, against one project period, or half of it when either clock has a
       falling-edge user or the root is not of the `register` class. This budget is a
-      limitation, recorded in every openXC7 build record with a derived clock: "derived
-      clock on general routing: root insertion delay and skew not included in the
-      family-path budget; hold not checked". Vivado times the root's generated clock with
-      its insertion delay and is not affected;
+      limitation, recorded in every openXC7 build record with a derived clock
+      (`demo_build.LIMIT_DERIVED_CLOCK`): "openXC7: derived clock on general routing: root
+      insertion delay and skew not included in the family-path budget; hold not checked".
+      Vivado times the root's generated clock with its insertion delay and is not affected;
   - every path between a clock of the project family and `sys` or `osc` is a crossing,
     unchanged. It must start at a `tt_cdc` `source` register and end at a `sync` one, at
     the budget, in both flows. A derived-to-sys path with no mark fails the build
