@@ -313,7 +313,7 @@ def gamepad_check(console: demo_console.Console, result, out: Path, window: Step
     target_ms = start_ms + STEP_SETTLE_MS
     # The firmware's time runs with the wall's: the wait is bounded by the time left to the
     # step and one command's slack (`gamepad_worst_s`), even if that time stopped.
-    wait_s = (target_ms - first_ms) / 1000 + demo_console.COMMAND_TIMEOUT_S
+    wait_s = (target_ms - first_ms) / MS_PER_S + demo_console.COMMAND_TIMEOUT_S
     give_up = time.monotonic() + wait_s
     while (state := console.state(demo_console.COMMAND_TIMEOUT_S)).t_ms < target_ms:
         if time.monotonic() >= give_up:
@@ -364,6 +364,7 @@ def gamepad_check(console: demo_console.Console, result, out: Path, window: Step
 
 
 GAMEPAD_POLL_S = 0.5  # between two `state`s while waiting for the step
+MS_PER_S = 1000  # the firmware counts its time in ms
 
 
 def gamepad_worst_s(window: StepWindow, fb_size: tuple[int, int] = arty_demo.FB_SIZE) -> float:

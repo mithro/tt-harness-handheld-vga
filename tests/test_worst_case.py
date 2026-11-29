@@ -116,7 +116,7 @@ NOT_A_LOAD = {
         "CONNECT_TIMEOUT_S": "ssh's connect, inside each command's own time limit",
     },
     "demo_console": {},
-    "script": {},
+    "script": {"MS_PER_S": "a unit: the firmware's time is in ms"},
 }
 _CONSTANT = re.compile(r"[A-Z][A-Z0-9_]*_(?:S|MS)")
 
@@ -174,6 +174,22 @@ def test_every_time_constant_is_counted_or_named_as_not_part_of_a_load(name: str
             "give_up = time.monotonic() + wait_s + 2",
         ),
         ("script", "time.sleep(GAMEPAD_POLL_S)", "time.sleep(0.5)"),
+        # through a local name: assigned, then given to the wait
+        (
+            "script",
+            "wait_s = (target_ms - first_ms) / MS_PER_S + ",
+            "wait_s = (target_ms - first_ms) / MS_PER_S + 3 + ",
+        ),
+        (
+            "run",
+            "        deadline = time.monotonic() + timeout_s\n",
+            "        timeout_s += 30\n        deadline = time.monotonic() + timeout_s\n",
+        ),
+        (
+            "demo_console",
+            "    deadline = console.deadline(wait_s)\n",
+            "    slack = 2\n    deadline = console.deadline(wait_s + slack)\n",
+        ),
     ],
 )
 def test_an_inlined_literal_fails_the_census(name: str, old: str, new: str) -> None:
