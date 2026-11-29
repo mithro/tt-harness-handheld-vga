@@ -225,14 +225,32 @@ def test_the_plan_is_every_design_on_both_toolchains_twice_for_twice(script) -> 
     assert set(script.TWICE) <= set(script.pool.POOL) and script.GAMEPAD in script.pool.POOL
 
 
-def test_the_claim_is_sized_from_the_plan(script) -> None:
+def _built(**changes):
+    """What the claim's sizing reads of a build."""
+    return SimpleNamespace(clock_hz=25_175_000, atspeed_clocks=1_000_000, **changes)
+
+
+def _prepared(script, plan):
+    return {(pid, tc): script.Prepared(_built(), None) for pid, tc, _ in plan}
+
+
+def test_the_claim_is_sized_from_the_plan_and_the_last_loads_worst_case(script) -> None:
     plan = script.run_plan(list(script.pool.POOL), ["vivado", "openxc7"])
+    prepared = _prepared(script, plan)
     plain = script.load_estimate_s("tt07/tt_um_tinytapeout_dvd_screensaver")
     gamepad = script.load_estimate_s(script.GAMEPAD)
     assert gamepad > plain + 15  # it waits 15 s for the step and reads back twice more
-    total = 18 * plain + 2 * gamepad
-    assert script.claim_minutes(plan) == -(-total * script.CLAIM_MARGIN // 60)
-    assert script.claim_minutes(plan) <= script.CLAIM_MAX_MIN
+    pid, tc, _ = plan[-1]
+    worst = script.load_worst_s(pid, prepared[pid, tc])
+    total = (18 * plain + 2 * gamepad) * script.CLAIM_MARGIN + worst
+    assert script.claim_minutes(plan, prepared) == -(-total // 60)
+    assert script.claim_minutes(plan, prepared) <= script.CLAIM_MAX_MIN
+    # The worst case is every time limit of a load, more than its estimate.
+    for p in ("tt07/tt_um_tinytapeout_dvd_screensaver", script.GAMEPAD):
+        assert script.load_worst_s(p, prepared[p, "vivado"]) > script.load_estimate_s(p)
+    assert script.load_worst_s(script.GAMEPAD, prepared[script.GAMEPAD, "vivado"]) > (
+        script.load_worst_s(pid, prepared[pid, tc]) + 15
+    )
 
 
 def test_the_broker_is_reached_only_through_its_cli(script) -> None:
@@ -243,29 +261,47 @@ def test_the_broker_is_reached_only_through_its_cli(script) -> None:
         "fpgas-online-mcp@latest",
         "fpgas-online",
     )
+    assert script.CLAIMS_COMMAND == (
+        "uvx --refresh --from fpgas-online-mcp@latest fpgas-online claims"
+    )
 
 
-class FakeBroker:
-    def __init__(self, fail: Exception | None = None, minutes_left: float = 120) -> None:
-        self.fail = fail
-        self.minutes_left = minutes_left
-        self.claimed: list[tuple] = []
-        self.released: list[str] = []
+class FakeCli:
+    """The broker's CLI (`Broker`'s `call`): its claim answer, and whether release works."""
 
-    def claim(self, board, purpose, minutes):
-        if self.fail:
-            raise self.fail
-        self.claimed.append((board, purpose, minutes))
-        expires = datetime.now(UTC) + timedelta(minutes=self.minutes_left)
-        return SimpleNamespace(
-            claim_id="c-1",
-            board=board,
-            expires=expires,
-            left_s=lambda: (expires - datetime.now(UTC)).total_seconds(),
+    def __init__(self, script, answer=None, minutes_left: float = 120, release_fails: bool = False):
+        self.script = script
+        expires = (datetime.now(UTC) + timedelta(minutes=minutes_left)).isoformat()
+        self.answer = (
+            answer
+            if answer is not None
+            else {
+                "claim_id": "c-1",
+                "board": "ps1:pi3",
+                "expires": expires,
+                "in_use": {"verdict": "idle"},
+            }
         )
+        self.release_fails = release_fails
+        self.calls: list[list[str]] = []
 
-    def release(self, claim_id):
-        self.released.append(claim_id)
+    def __call__(self, args):
+        self.calls.append(args)
+        if args[0] == "release":
+            if self.release_fails:
+                raise self.script.BrokerError("the broker refused release (status 1): boom")
+            return {"released": args[1]}
+        if isinstance(self.answer, BaseException):
+            raise self.answer
+        return self.answer
+
+    @property
+    def claimed(self) -> list[list[str]]:
+        return [c for c in self.calls if c[0] == "claim"]
+
+    @property
+    def released(self) -> list[str]:
+        return [c[1] for c in self.calls if c[0] == "release"]
 
 
 def _ok_doc(pid: str, gamepad=None, fb="exact") -> dict:
@@ -280,45 +316,172 @@ def _ok_doc(pid: str, gamepad=None, fb="exact") -> dict:
 
 @pytest.fixture
 def run_env(script, tmp_path: Path, monkeypatch):
-    """`_cmd_run` with no board: the builds exist, loads are `loads(pid, tc, k)`."""
+    """`_cmd_run` with no board: the builds exist, loads are `loads(pid, tc, k)`, and the
+    board each load went to is recorded."""
     monkeypatch.setattr(script, "WORK", tmp_path / "work")
-    monkeypatch.setattr(script, "existing_build", lambda pid, tc: None)
+    monkeypatch.setattr(script, "existing_build", lambda pid, tc: _built())
+    monkeypatch.setattr(script, "_reference", lambda pid: None)
     calls: list[tuple] = []
-    env = SimpleNamespace(calls=calls, loads=lambda pid, tc, k: _ok_doc(pid))
+    boards: list = []
+    env = SimpleNamespace(calls=calls, boards=boards, loads=lambda pid, tc, k: _ok_doc(pid))
 
-    def run_one(board, runner, pid, tc, k):
+    def run_one(board, runner, pid, tc, k, prepared):
         calls.append((pid, tc, k))
+        boards.append(board)
         return env.loads(pid, tc, k)
 
     monkeypatch.setattr(script, "run_one", run_one)
     env.args = SimpleNamespace(
-        board_id="ps1:pi3",
-        host="ps1.fpgas.online",
-        port=10322,
-        uart=UART,
-        user="pi",
-        known_hosts=None,
-        toolchain=["vivado", "openxc7"],
-        ids=[],
+        board_id="ps1:pi3", known_hosts=None, toolchain=["vivado", "openxc7"], ids=[]
     )
     return env
 
 
-def test_a_run_claims_then_loads_the_plan_and_releases(script, run_env) -> None:
-    broker = FakeBroker()
-    assert script._cmd_run(run_env.args, broker) == 0
+def _run(script, run_env, cli: FakeCli) -> int:
+    return script._cmd_run(run_env.args, script.Broker(cli), runner=object())
+
+
+def test_a_run_claims_then_loads_the_plan_on_the_claimed_board_and_releases(
+    script, run_env
+) -> None:
+    cli = FakeCli(script)
+    assert _run(script, run_env, cli) == 0
     plan = script.run_plan(list(script.pool.POOL), ["vivado", "openxc7"])
     assert run_env.calls == plan
-    assert broker.claimed == [
-        ("ps1:pi3", "tt-harness pool run, 20 loads", script.claim_minutes(plan))
+    minutes = script.claim_minutes(plan, _prepared(script, plan))
+    assert cli.claimed == [
+        [
+            "claim",
+            "ps1:pi3",
+            "--purpose",
+            "tt-harness pool run, 20 loads",
+            "--minutes",
+            str(minutes),
+        ]
     ]
-    assert broker.released == ["c-1"]
+    assert cli.released == ["c-1"]
+    # The loads go to the claimed board, whose host, port and UART follow from its id.
+    assert set(run_env.boards) == {script.BOARDS["ps1:pi3"]}
+    assert script.BOARDS["ps1:pi3"].port == 10322
 
 
-def test_no_claim_means_no_load(script, run_env) -> None:
-    broker = FakeBroker(fail=script.BrokerError("the board is in use"))
-    assert script._cmd_run(run_env.args, broker) == 2
-    assert run_env.calls == [] and broker.released == []
+def test_no_host_port_or_uart_can_be_given_and_an_unknown_board_is_refused(
+    script, run_env, capsys
+) -> None:
+    with pytest.raises(SystemExit):
+        script.main(["run", "--board-id", "ps1:pi3", "--known-hosts", "k", "--host", "x"])
+    with pytest.raises(SystemExit):
+        script.main(["run", "--board-id", "ps1:pi5", "--known-hosts", "k"])
+    run_env.args.board_id = "ps1:pi5"  # past the parser: still no claim and no load
+    cli = FakeCli(script)
+    assert _run(script, run_env, cli) == 2
+    assert cli.calls == [] and run_env.calls == []
+
+
+def test_a_claim_of_another_board_loads_nothing_and_is_released(script, run_env) -> None:
+    cli = FakeCli(script)
+    cli.answer = {**cli.answer, "board": "ps1:pi7"}
+    assert _run(script, run_env, cli) == 2
+    assert run_env.calls == [] and cli.released == ["c-1"]
+    # A broker that hands back another board's claim all the same: the guard in _cmd_run.
+    other = SimpleNamespace(
+        claim=lambda board, purpose, minutes: script.Claim(
+            "c-2", "ps1:pi7", datetime.now(UTC) + timedelta(hours=2)
+        ),
+        released=[],
+    )
+    other.release = other.released.append
+    assert script._cmd_run(run_env.args, other, runner=object()) == 2
+    assert run_env.calls == [] and other.released == ["c-2"]
+
+
+def test_a_refused_claim_means_no_load(script, run_env) -> None:
+    cli = FakeCli(script, answer=script.BrokerError("the broker refused claim (status 1): in use"))
+    assert _run(script, run_env, cli) == 2
+    assert run_env.calls == [] and cli.released == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"claim_id": "c-1", "board": "ps1:pi3", "expires": "soon", "in_use": {"verdict": "idle"}},
+        {"claim_id": "c-1", "board": "ps1:pi3", "in_use": {"verdict": "idle"}},
+        {"claim_id": "c-1", "board": "ps1:pi3", "expires": "2099-01-01T00:00:00Z"},
+        {
+            "claim_id": "c-1",
+            "board": "ps1:pi3",
+            "expires": "2099-01-01T00:00:00Z",
+            "in_use": {"verdict": "unknown"},
+        },
+    ],
+    ids=["bad expires", "no expires", "no in-use", "not idle"],
+)
+def test_an_unusable_or_busy_claim_answer_with_a_claim_id_is_released(
+    script, run_env, answer, capfd
+) -> None:
+    cli = FakeCli(script, answer=answer)
+    assert _run(script, run_env, cli) == 2
+    assert run_env.calls == [] and cli.released == ["c-1"]
+    assert "WARNING" not in capfd.readouterr().out
+
+
+def test_a_claim_that_cannot_be_released_after_a_bad_answer_is_a_loud_warning(
+    script, run_env, capfd
+) -> None:
+    cli = FakeCli(script, release_fails=True)
+    cli.answer = {**cli.answer, "in_use": {"verdict": "in use"}}
+    assert _run(script, run_env, cli) == 2
+    out = capfd.readouterr()
+    for stream in (out.out, out.err):
+        assert "*** WARNING: the claim c-1 was not released" in stream
+        assert "fpgas-online release c-1" in stream
+    assert run_env.calls == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"board": "ps1:pi3"}, ["not", "an", "object"], KeyboardInterrupt()],
+    ids=["no claim_id", "not an object", "ctrl-c while claiming"],
+)
+def test_a_claim_in_an_unknown_state_is_a_loud_warning_with_the_claims_command(
+    script, run_env, answer, capfd
+) -> None:
+    cli = FakeCli(script, answer=answer)
+    assert _run(script, run_env, cli) == 2
+    out = capfd.readouterr()
+    for stream in (out.out, out.err):
+        assert "*** WARNING: the state of the claim of ps1:pi3 is unknown" in stream
+        assert script.CLAIMS_COMMAND in stream
+    assert run_env.calls == [] and cli.released == []
+
+
+def test_ctrl_c_while_reading_the_claim_answer_still_releases_it(
+    script, run_env, monkeypatch
+) -> None:
+    cli = FakeCli(script)
+
+    def interrupted(text):
+        raise KeyboardInterrupt
+
+    # The script's name for datetime, so that reading the answer's expiry is interrupted.
+    monkeypatch.setattr(
+        script, "datetime", SimpleNamespace(fromisoformat=interrupted, now=datetime.now)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _run(script, run_env, cli)
+    assert cli.released == ["c-1"] and run_env.calls == []
+
+
+def test_a_release_that_fails_after_the_run_is_a_loud_warning_and_exit_2(
+    script, run_env, capfd
+) -> None:
+    cli = FakeCli(script, release_fails=True)
+    assert _run(script, run_env, cli) == 2
+    out = capfd.readouterr()
+    for stream in (out.out, out.err):
+        assert "*** WARNING: the claim c-1 was not released" in stream
+        assert "fpgas-online release c-1" in stream
+    assert len(run_env.calls) == 20  # every load passed; the claim is still held: 2
 
 
 def test_a_busy_board_stops_the_run_writes_the_error_and_releases(script, run_env) -> None:
@@ -328,45 +491,79 @@ def test_a_busy_board_stops_the_run_writes_the_error_and_releases(script, run_en
         return _ok_doc(pid)
 
     run_env.loads = loads
-    broker = FakeBroker()
-    assert script._cmd_run(run_env.args, broker) == 2
-    assert len(run_env.calls) == 3 and broker.released == ["c-1"]
+    cli = FakeCli(script)
+    assert _run(script, run_env, cli) == 2
+    assert len(run_env.calls) == 3 and cli.released == ["c-1"]
     pid, tc, k = run_env.calls[-1]
     doc = json.loads((script.work_dir(pid) / f"run-{tc}-{k}.json").read_text())
     assert doc == {"id": pid, "error": "board busy: terminal /dev/pts/2 was active 5 s ago"}
 
 
-def test_a_failed_load_writes_its_error_json_and_releases(script, run_env) -> None:
-    def loads(pid, tc, k):
-        raise hw.RunError("loading the bitstream failed with status 1: JTAG init failed")
-
-    run_env.loads = loads
-    broker = FakeBroker()
-    assert script._cmd_run(run_env.args, broker) == 2
-    pid, tc, k = run_env.calls[0]
-    doc = json.loads((script.work_dir(pid) / f"run-{tc}-{k}.json").read_text())
-    assert "JTAG init failed" in doc["error"] and broker.released == ["c-1"]
-
-
-@pytest.mark.parametrize("raised", [RuntimeError("unexpected"), KeyboardInterrupt()])
-def test_an_exception_or_ctrl_c_still_releases_the_claim(script, run_env, raised) -> None:
+@pytest.mark.parametrize(
+    "raised",
+    [
+        hw.RunError("loading the bitstream failed with status 1: JTAG init failed"),
+        KeyError("pid"),  # e.g. a probe answer of another layout
+        RuntimeError("unexpected"),
+    ],
+    ids=["RunError", "KeyError", "RuntimeError"],
+)
+def test_any_failed_load_writes_its_error_json_and_releases(script, run_env, raised) -> None:
     def loads(pid, tc, k):
         raise raised
 
     run_env.loads = loads
-    broker = FakeBroker()
-    with pytest.raises(type(raised)):
-        script._cmd_run(run_env.args, broker)
-    assert broker.released == ["c-1"]
+    cli = FakeCli(script)
+    assert _run(script, run_env, cli) == 2
+    pid, tc, k = run_env.calls[0]
+    doc = json.loads((script.work_dir(pid) / f"run-{tc}-{k}.json").read_text())
+    assert doc["error"].startswith(f"FAILED: {type(raised).__name__}: ")
+    assert cli.released == ["c-1"]
 
 
-def test_a_load_the_claim_cannot_cover_is_not_started(script, run_env) -> None:
-    broker = FakeBroker(minutes_left=1)
-    assert script._cmd_run(run_env.args, broker) == 2
-    assert run_env.calls == [] and broker.released == ["c-1"]
-    pid = next(iter(script.pool.POOL))
-    doc = json.loads((script.work_dir(pid) / "run-vivado-1.json").read_text())
-    assert "the claim has" in doc["error"] and "this load needs about" in doc["error"]
+def test_ctrl_c_during_a_load_writes_its_error_json_and_releases(script, run_env) -> None:
+    def loads(pid, tc, k):
+        raise KeyboardInterrupt
+
+    run_env.loads = loads
+    cli = FakeCli(script)
+    with pytest.raises(KeyboardInterrupt):
+        _run(script, run_env, cli)
+    pid, tc, k = run_env.calls[0]
+    doc = json.loads((script.work_dir(pid) / f"run-{tc}-{k}.json").read_text())
+    assert doc["error"].startswith("KeyboardInterrupt") and cli.released == ["c-1"]
+
+
+def test_a_relay_that_did_not_exit_after_a_good_load_keeps_its_verdicts(script, run_env) -> None:
+    def loads(pid, tc, k):
+        doc = {**_ok_doc(pid), "after_load_error": "RunError: our console relay did not exit"}
+        script._write(script.work_dir(pid) / f"run-{tc}-{k}.json", doc)
+        raise script.AfterLoadError(doc, hw.RunError("our console relay did not exit"))
+
+    run_env.loads = loads
+    cli = FakeCli(script)
+    assert _run(script, run_env, cli) == 2
+    pid, tc, k = run_env.calls[0]
+    doc = json.loads((script.work_dir(pid) / f"run-{tc}-{k}.json").read_text())
+    assert (
+        doc["atspeed"] == {"verdict": "exact"} and "relay did not exit" in doc["after_load_error"]
+    )
+    assert len(run_env.calls) == 1 and cli.released == ["c-1"]
+
+
+def test_a_load_the_claim_cannot_cover_at_its_worst_is_not_started(script, run_env) -> None:
+    plan = script.run_plan(list(script.pool.POOL), ["vivado", "openxc7"])
+    first, tc, _ = plan[0]
+    worst_min = script.load_worst_s(first, _prepared(script, plan)[first, tc]) / 60
+    cli = FakeCli(
+        script, minutes_left=worst_min - 0.5
+    )  # more than its estimate, less than its worst
+    assert script.load_estimate_s(first) / 60 < worst_min - 0.5
+    assert _run(script, run_env, cli) == 2
+    assert run_env.calls == [] and cli.released == ["c-1"]
+    doc = json.loads((script.work_dir(first) / "run-vivado-1.json").read_text())
+    assert doc["error"].startswith("claim too short: ")
+    assert "worst case" in doc["error"] and "cannot extend a claim" in doc["error"]
 
 
 def test_the_exit_status_counts_every_verdict(script, run_env) -> None:
@@ -385,28 +582,16 @@ def test_the_exit_status_counts_every_verdict(script, run_env) -> None:
     ):
         run_env.loads = loads
         run_env.calls.clear()
-        assert script._cmd_run(run_env.args, FakeBroker()) == 1
+        assert _run(script, run_env, FakeCli(script)) == 1
 
 
 def test_a_claim_that_is_not_idle_is_released_and_refused(script) -> None:
-    calls: list[list[str]] = []
-    expires = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
-
-    def call(args):
-        calls.append(args)
-        if args[0] == "release":
-            return {"released": args[1]}
-        return {
-            "claim_id": "c-9",
-            "board": "ps1:pi3",
-            "expires": expires,
-            "in_use": {"verdict": "unknown"},
-        }
-
+    cli = FakeCli(script)
+    cli.answer = {**cli.answer, "claim_id": "c-9", "in_use": {"verdict": "unknown"}}
     with pytest.raises(script.BrokerError, match="'unknown'"):
-        script.Broker(call).claim("ps1:pi3", "p", 30)
-    assert calls[-1] == ["release", "c-9"]
-    assert calls[0] == ["claim", "ps1:pi3", "--purpose", "p", "--minutes", "30"]
+        script.Broker(cli).claim("ps1:pi3", "p", 30)
+    assert cli.calls[-1] == ["release", "c-9"]
+    assert cli.calls[0] == ["claim", "ps1:pi3", "--purpose", "p", "--minutes", "30"]
 
 
 def test_longmatch_with_no_read_back_records_why(script, tmp_path, monkeypatch) -> None:

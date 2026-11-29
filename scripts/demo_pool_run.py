@@ -17,17 +17,22 @@ drivers and the feedback). A failed build is a result; nothing is retried or rel
 
 It prints one line per build with the time remaining and the expected finish time.
 
-    uv run python scripts/demo_pool_run.py run --board-id ps1:pi3 --host H --port P \\
-        --uart U --known-hosts F [--toolchain T ...] [ID ...]
+    uv run python scripts/demo_pool_run.py run --board-id ps1:pi3 --known-hosts F \\
+        [--toolchain T ...] [ID ...]
 
-`run` checks first that every build of the plan exists with the current identity
-(`demo_build.reusable`; it never builds, and a missing build is an error before anything
-else). The plan is every design on every toolchain, twice for the two designs with
-asynchronous resets (`TWICE`, because a check needs a new configuration): 20 loads for the
-whole pool. It then claims the board through the fpgas.online broker (`BROKER`, its CLI),
-for the plan's estimate `CLAIM_MARGIN` times over, and refuses to start without an idle
-claim; the claim is released on every way out, an exception or Ctrl-C included. A load the
-claim's time left does not cover is not started.
+`--board-id` (the broker's name) is the only board input: its host, port and UART come from
+`BOARDS`, and the board claimed is the board loaded. `run` first finds, once, every planned
+build with the current identity (`demo_build.reusable`; it never builds, and a missing build
+is an error before anything else) and its reference (`prepare`). The plan is every design on
+every toolchain, twice for the two designs with asynchronous resets (`TWICE`, because a
+check needs a new configuration): 20 loads for the whole pool. It then claims the board
+through the fpgas.online broker (`BROKER`, its CLI) for the plan's estimate `CLAIM_MARGIN`
+times over plus the last load's worst case (`claim_minutes`; the broker cannot extend a
+claim), and refuses to start without an idle claim. Every claim the broker names is released
+on every way out, an unusable answer, an exception or Ctrl-C included; one that cannot be
+released, or a claim whose state is unknown, is a loud WARNING and exit status 2. A load
+whose worst case (`load_worst_s`, the sum of its time limits) the claim's time left does not
+cover is not started: "claim too short".
 
 Each load goes through `tt_harness.host.run.demo_session` (the board host's activity check
 first: a busy board stops the whole run) and runs `tt_harness.host.demo_console.run_checks`
@@ -364,6 +369,24 @@ def _reference(project_id: str) -> verdict.Reference:
     return ref
 
 
+@dataclass(frozen=True)
+class Prepared:
+    """What one planned load needs, found before the claim: the build with the current
+    identity, and the reference (no tool is asked its version while the board is held)."""
+
+    built: demo_build.DemoBuildResult
+    ref: verdict.Reference
+
+
+def prepare(plan: list[tuple[str, str, int]]) -> dict[tuple[str, str], Prepared]:
+    """Each planned design and toolchain's build and reference, once."""
+    out: dict[tuple[str, str], Prepared] = {}
+    for pid, tc, _ in plan:
+        if (pid, tc) not in out:
+            out[pid, tc] = Prepared(existing_build(pid, tc), _reference(pid))
+    return out
+
+
 def existing_build(project_id: str, toolchain: str) -> demo_build.DemoBuildResult:
     """The build in the default directory, only if it has the current identity."""
     sources = pool.load_sources(project_id)
@@ -381,9 +404,24 @@ def existing_build(project_id: str, toolchain: str) -> demo_build.DemoBuildResul
     return found
 
 
-def run_one(board: hw.Board, runner: hw.Runner, project_id: str, toolchain: str, k: int) -> dict:
-    built = existing_build(project_id, toolchain)
-    ref = _reference(project_id)
+class AfterLoadError(RuntimeError):
+    """The load's checks ran, but its session did not end cleanly (our relay did not exit):
+    `doc` is the load's JSON, verdicts kept, with the error beside them; the run stops."""
+
+    def __init__(self, doc: dict, error: Exception) -> None:
+        super().__init__(f"after the checks: {type(error).__name__}: {error}")
+        self.doc = doc
+
+
+def run_one(
+    board: hw.Board,
+    runner: hw.Runner,
+    project_id: str,
+    toolchain: str,
+    k: int,
+    prepared: Prepared,
+) -> dict:
+    built, ref = prepared.built, prepared.ref
     window = (
         step_window(json.loads(demo_json(project_id).read_text()))
         if (project_id == GAMEPAD)
@@ -393,15 +431,34 @@ def run_one(board: hw.Board, runner: hw.Runner, project_id: str, toolchain: str,
     started = datetime.now(UTC).isoformat(timespec="seconds")
     began = time.monotonic()
     extra = None
-    with hw.demo_session(built, board, runner) as console:
-        try:
-            result = demo_console.run_checks(console, built, ref, out)
-            if window is not None:
-                extra = gamepad_check(console, result, out, window)
-        finally:
-            (out / demo_console.LOG_NAME).write_bytes(bytes(console.received))
+    result = None
+    checked = False  # the checks ran to the end: a later failure is the session's end
+    after = None
+    try:
+        with hw.demo_session(built, board, runner) as console:
+            try:
+                result = demo_console.run_checks(console, built, ref, out)
+                if window is not None:
+                    extra = gamepad_check(console, result, out, window)
+            finally:
+                (out / demo_console.LOG_NAME).write_bytes(bytes(console.received))
+            checked = True
+    except Exception as e:
+        if not checked:
+            raise
+        after = e  # our relay did not exit, after the checks: keep their verdicts
+    doc = _load_doc(built, result, extra, board, toolchain, k, started, began)
+    if after is not None:
+        doc["after_load_error"] = f"{type(after).__name__}: {after}"
+    _write(work_dir(project_id) / f"run-{toolchain}-{k}.json", doc)
+    if after is not None:
+        raise AfterLoadError(doc, after)
+    return doc
+
+
+def _load_doc(built, result, extra, board, toolchain, k, started, began) -> dict:
     record = json.loads(demo_build.record_path(built.bitstream.parent).read_text())
-    doc = {
+    return {
         **cli.demo_doc(result),
         "run": {
             "toolchain": toolchain,
@@ -421,8 +478,6 @@ def run_one(board: hw.Board, runner: hw.Runner, project_id: str, toolchain: str,
         },
         "gamepad": extra,
     }
-    _write(work_dir(project_id) / f"run-{toolchain}-{k}.json", doc)
-    return doc
 
 
 # The board's claim, through the fpgas.online broker's CLI (the one way this script reaches
@@ -442,8 +497,40 @@ FB_READ_S = (320 * 240 + 64) * 10 / demo_console.BAUD + demo_console.FB_FRAME_WA
 COMMANDS_S = 4 * demo_console.COMMAND_TIMEOUT_S
 
 
+FB_WORST_S = (
+    (320 * 240 + 64) * 10 / demo_console.BAUD * 1.5
+    + demo_console.FB_FRAME_WAIT_S
+    + demo_console.COMMAND_TIMEOUT_S
+)  # the time limit of one read-back, as run_checks and gamepad_check set it
+
+# The boards this script loads, by the broker's name: the one input (`run --board-id`), from
+# which the host, port and UART follow. The broker gives none of them (its `status` and
+# `boards` answers carry the id, condition and in-use verdict only), so they are here, in one
+# place (docs/arty-boards.md: ps1 pi3, port 10322, the Arty with USB serial 210319A43AD3).
+BOARDS = {
+    "ps1:pi3": hw.Board(
+        host="ps1.fpgas.online",
+        port=10322,
+        uart="/dev/serial/by-id/usb-Digilent_Digilent_USB_Device_210319A43AD3-if01-port0",
+    ),
+}
+CLAIMS_COMMAND = " ".join((*BROKER, "claims"))
+
+
 class BrokerError(RuntimeError):
-    """The broker refused, failed, or answered with something unusable."""
+    """The broker refused or failed, and no claim of ours is held."""
+
+
+class ClaimNotReleased(BrokerError):
+    """A claim we hold (`claim_id`) could not be released: it is still held."""
+
+    def __init__(self, claim_id: str, why: object) -> None:
+        super().__init__(f"the claim {claim_id} was not released: {why}")
+        self.claim_id = claim_id
+
+
+class ClaimStateUnknown(BrokerError):
+    """The broker may or may not hold a claim for us, and its claim_id is not known."""
 
 
 @dataclass(frozen=True)
@@ -478,33 +565,68 @@ def broker_cli(args: list[str]) -> dict:
         raise BrokerError(f"the broker's answer to {args[0]} is not JSON: {e}") from e
 
 
+def _capped(doc: object) -> str:
+    return repr(doc)[:400]
+
+
 class Broker:
-    """Claims and releases a board through `call` (`broker_cli`; a fake in the tests)."""
+    """Claims and releases a board through `call` (`broker_cli`; a fake in the tests).
+
+    Once the broker's answer names a claim_id, that claim is ours: `claim` releases it on
+    every way out but returning it (an unusable answer, a claim that is not idle or is of
+    another board, Ctrl-C), and a release that fails is `ClaimNotReleased`. Without a
+    claim_id (an answer without one, Ctrl-C while the broker was claiming) the state is
+    `ClaimStateUnknown`."""
 
     def __init__(self, call=broker_cli) -> None:
         self._call = call
 
     def claim(self, board: str, purpose: str, minutes: int) -> Claim:
-        doc = self._call(["claim", board, "--purpose", purpose, "--minutes", str(minutes)])
         try:
-            claim = Claim(
-                str(doc["claim_id"]),
-                str(doc["board"]),
-                datetime.fromisoformat(doc["expires"]).astimezone(UTC),
-            )
-            verdict = doc["in_use"]["verdict"]
-        except (KeyError, TypeError, ValueError) as e:
-            raise BrokerError(f"the broker's claim answer is unusable ({e!r}): {doc!r}") from e
-        if verdict != "idle" or claim.board != board:
-            self.release(claim.claim_id)
-            raise BrokerError(
-                f"the claim of {board} is for {claim.board!r} with the in-use check "
-                f"{verdict!r}, not an idle {board}; released"
-            )
-        return claim
+            doc = self._call(["claim", board, "--purpose", purpose, "--minutes", str(minutes)])
+        except KeyboardInterrupt:
+            raise ClaimStateUnknown("interrupted while the broker was claiming") from None
+        claim_id = doc.get("claim_id") if isinstance(doc, dict) else None
+        if not isinstance(claim_id, str) or not claim_id:
+            raise ClaimStateUnknown(f"the broker's claim answer has no claim_id: {_capped(doc)}")
+        held = True  # ours to release until it is handed to the caller
+        try:
+            try:
+                claim = Claim(
+                    claim_id,
+                    str(doc["board"]),
+                    datetime.fromisoformat(doc["expires"]).astimezone(UTC),
+                )
+                verdict = doc["in_use"]["verdict"]
+            except (KeyError, TypeError, ValueError) as e:
+                raise BrokerError(
+                    f"the broker's claim answer is unusable ({e!r}): {_capped(doc)}; released"
+                ) from e
+            if verdict != "idle" or claim.board != board:
+                raise BrokerError(
+                    f"the claim of {board} is for {claim.board!r} with the in-use check "
+                    f"{verdict!r}, not an idle {board}; released"
+                )
+            held = False
+            return claim
+        finally:
+            if held:
+                self.release(claim_id)
 
     def release(self, claim_id: str) -> None:
-        self._call(["release", claim_id])
+        try:
+            self._call(["release", claim_id])
+        except BrokerError as e:
+            raise ClaimNotReleased(claim_id, e) from e
+        except KeyboardInterrupt:
+            raise ClaimNotReleased(claim_id, "interrupted while releasing") from None
+
+
+def _warn(text: str) -> None:
+    """A warning the operator must act on, on stdout and stderr."""
+    line = f"*** WARNING: {text}"
+    print(line, flush=True)
+    print(line, file=sys.stderr, flush=True)
 
 
 def run_plan(ids: list[str], toolchains: list[str]) -> list[tuple[str, str, int]]:
@@ -527,9 +649,30 @@ def load_estimate_s(project_id: str) -> float:
     return s
 
 
-def claim_minutes(plan: list[tuple[str, str, int]]) -> int:
-    """The claim's length for `plan`: its estimate, `CLAIM_MARGIN` times over."""
-    return math.ceil(sum(load_estimate_s(pid) for pid, _, _ in plan) * CLAIM_MARGIN / 60)
+def load_worst_s(project_id: str, prepared: Prepared) -> float:
+    """The longest one load of `project_id` can take: the sum of its time limits."""
+    host = hw.COMMAND_TIMEOUT_S
+    console = demo_console.COMMAND_TIMEOUT_S
+    s = host  # the activity check
+    s += 4 * host  # the directory, the two uploads and their check
+    s += hw.LISTEN_TIMEOUT_S + hw.LOAD_TIMEOUT_S
+    s += demo_console.BOOT_TIMEOUT_S + demo_console.boot_check_wait_s(prepared.built)
+    s += 4 * console + demo_console.MODE_WAIT_S + FB_WORST_S  # seg, state, mode, atspeed, fb
+    s += host + hw.RELAY_EXIT_S + 3 * host  # the removal; the relay's exit, its last poll
+    if project_id == GAMEPAD:
+        window = step_window(json.loads(demo_json(project_id).read_text()))
+        s += (window.start_ms + STEP_SETTLE_MS) / 1000  # the wait for the step
+        s += 5 * console + 2 * FB_WORST_S  # the states, the press, two read-backs
+    return s
+
+
+def claim_minutes(plan: list[tuple[str, str, int]], prepared: dict) -> int:
+    """The claim's length for `plan`: its estimate `CLAIM_MARGIN` times over, plus the last
+    load's worst case, so that a run at the estimate still has that load's worst case left
+    (the broker cannot extend a claim)."""
+    estimate = sum(load_estimate_s(pid) for pid, _, _ in plan) * CLAIM_MARGIN
+    pid, tc, _ = plan[-1]
+    return math.ceil((estimate + load_worst_s(pid, prepared[pid, tc])) / 60)
 
 
 def load_ok(doc: dict) -> bool:
@@ -542,62 +685,99 @@ def load_ok(doc: dict) -> bool:
     )
 
 
-def _cmd_run(args: argparse.Namespace, broker: Broker | None = None) -> int:
-    """Every load of the plan under one claim of `args.board_id`, released on every way out.
-    0: every load passed; 1: some verdict did not; 2: the run stopped (board busy, the
-    claim, a failure: the error is in that load's JSON)."""
-    board = hw.Board(host=args.host, port=args.port, uart=args.uart, user=args.user)
-    runner = hw.SshRunner(board, known_hosts=args.known_hosts)
+def _cmd_run(
+    args: argparse.Namespace, broker: Broker | None = None, runner: hw.Runner | None = None
+) -> int:
+    """Every load of the plan under one claim of `args.board_id`, on that board only,
+    released on every way out. 0: every load passed; 1: some verdict did not; 2: the run
+    stopped (board busy, the claim, a failure: the error is in that load's JSON)."""
+    board = BOARDS.get(args.board_id)
+    if board is None:
+        print(f"{args.board_id} is not a board this script loads: {', '.join(sorted(BOARDS))}")
+        return 2
+    runner = runner or hw.SshRunner(board, known_hosts=args.known_hosts)
     broker = broker or Broker()
     plan = run_plan(args.ids or list(pool.POOL), args.toolchain)
-    # Every build is checked before the claim: nothing is built while holding the board.
-    for pid, tc, _ in plan:
-        existing_build(pid, tc)
-    minutes = claim_minutes(plan)
+    # Every build and reference is found before the claim: nothing is built, and no tool
+    # is asked its version, while the board is held.
+    prepared = prepare(plan)
+    minutes = claim_minutes(plan, prepared)
     if minutes > CLAIM_MAX_MIN:
         print(f"the plan needs a claim of {minutes} min, over {CLAIM_MAX_MIN}: split it")
         return 2
+    purpose = f"tt-harness pool run, {len(plan)} loads"
     try:
-        claim = broker.claim(args.board_id, f"tt-harness pool run, {len(plan)} loads", minutes)
+        claim = broker.claim(args.board_id, purpose, minutes)
+    except ClaimNotReleased as e:
+        _warn(
+            f"{e}. It is still held: release it with `{' '.join((*BROKER, 'release', e.claim_id))}`"
+        )
+        return 2
+    except ClaimStateUnknown as e:
+        _warn(
+            f"the state of the claim of {args.board_id} is unknown ({e}). Check it with "
+            f"`{CLAIMS_COMMAND}` and release any claim of ours"
+        )
+        return 2
     except BrokerError as e:
         print(f"no claim of {args.board_id}, not starting: {e}", flush=True)
         return 2
     print(f"claimed {claim.board} until {claim.expires:%H:%M} UTC ({claim.claim_id})", flush=True)
     released = False
     try:
-        code = _run_claimed(board, runner, plan, claim)
+        if claim.board != args.board_id:  # the claimed board is the one loaded, or none is
+            print(f"the claim {claim.claim_id} is of {claim.board}, not {args.board_id}: no load")
+            code = 2
+        else:
+            code = _run_claimed(board, runner, plan, prepared, claim)
     finally:  # also on an exception and on Ctrl-C
         try:
             broker.release(claim.claim_id)
             released = True
             print(f"released {claim.claim_id}", flush=True)
-        except BrokerError as e:
-            print(f"WARNING: the claim {claim.claim_id} was not released: {e}", flush=True)
+        except ClaimNotReleased as e:
+            _warn(
+                f"{e}. It is still held: release it with "
+                f"`{' '.join((*BROKER, 'release', claim.claim_id))}`"
+            )
     return code if released else 2
 
 
-def _run_claimed(board: hw.Board, runner: hw.Runner, plan: list, claim: Claim) -> int:
+def _stop(pid: str, tc: str, k: int, why: str) -> int:
+    print(f"run {pid} {tc} {k} stopping: {why}", flush=True)
+    _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": why})
+    return 2
+
+
+def _run_claimed(
+    board: hw.Board, runner: hw.Runner, plan: list, prepared: dict, claim: Claim
+) -> int:
     worst = 0
     for i, (pid, tc, k) in enumerate(plan):
-        need = load_estimate_s(pid) * CLAIM_MARGIN
+        need = load_worst_s(pid, prepared[pid, tc])
         if claim.left_s() < need:
-            why = f"the claim has {claim.left_s():.0f} s left, this load needs about {need:.0f} s"
-            print(f"run {pid} {tc} {k} not started, stopping: {why}", flush=True)
-            _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": why})
-            return 2
+            return _stop(
+                pid,
+                tc,
+                k,
+                f"claim too short: {claim.left_s():.0f} s left on {claim.claim_id}, this "
+                f"load's worst case is {need:.0f} s, and the broker cannot extend a claim",
+            )
         left = sum(load_estimate_s(p) for p, _, _ in plan[i:])
         _progress(f"run {i + 1}/{len(plan)}: {pid} {tc} load {k}", left)
         try:
-            doc = run_one(board, runner, pid, tc, k)
+            doc = run_one(board, runner, pid, tc, k, prepared[pid, tc])
         except hw.BoardBusy as e:
-            why = f"board busy: {'; '.join(e.reasons)}"
-            print(f"run {pid} {tc} {k} stopping: {why}", flush=True)
-            _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": why})
+            return _stop(pid, tc, k, f"board busy: {'; '.join(e.reasons)}")
+        except AfterLoadError as e:  # its JSON has the verdicts and the error
+            print(f"run {pid} {tc} {k} checked, then stopping: {e}", flush=True)
             return 2
-        except (hw.RunError, demo_console.ConsoleError, OSError, ValueError) as e:
-            print(f"run {pid} {tc} {k} FAILED, stopping: {type(e).__name__}: {e}", flush=True)
-            _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": str(e)})
-            return 2
+        except BaseException as e:
+            why = f"{type(e).__name__}: {e}"
+            if not isinstance(e, Exception):  # Ctrl-C: recorded, then the claim is released
+                _write(work_dir(pid) / f"run-{tc}-{k}.json", {"id": pid, "error": why})
+                raise
+            return _stop(pid, tc, k, f"FAILED: {why}")
         fb = doc["framebuffer"]
         line = (
             f"run {i + 1}/{len(plan)} {pid} {tc} load {k}: atspeed {doc['atspeed']['verdict']}"
@@ -703,11 +883,12 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("ids", nargs="*", metavar="ID", help="default: every pool design")
     b.set_defaults(func=_cmd_build)
     r = sub.add_parser("run", help="load each pool build on the board and check it")
-    r.add_argument("--board-id", required=True, help="the broker's name, e.g. ps1:pi3")
-    r.add_argument("--host", required=True)
-    r.add_argument("--port", type=int, required=True)
-    r.add_argument("--uart", required=True)
-    r.add_argument("--user", default="pi")
+    r.add_argument(
+        "--board-id",
+        required=True,
+        choices=sorted(BOARDS),
+        help="the broker's name of the board: its host, port and UART follow from it",
+    )
     r.add_argument("--known-hosts", type=Path, required=True)
     r.add_argument("--toolchain", action="append", choices=demo_build.TOOLCHAINS, default=None)
     r.add_argument("ids", nargs="*", metavar="ID", help="default: every pool design")
