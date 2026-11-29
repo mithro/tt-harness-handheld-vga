@@ -484,8 +484,7 @@ def judge(probe: dict) -> Activity:
         reasons.append(f"the UART {probe['uart']} does not exist on the board host")
     for process in probe["processes"]:
         reasons.append(
-            f"process {process['pid']} ({process['user']}) {' and '.join(process['why'])}: "
-            f"{process['args']}"
+            f"process {process['pid']} ({process['program']}) {' and '.join(process['why'])}"
         )
     for terminal in probe["terminals"]:
         idle = now - max(float(terminal["read"]), float(terminal["written"]))
@@ -539,7 +538,20 @@ def probe_host(board: Board, runner: Runner) -> dict:
     probe = _marked(result.stdout, "probe")
     if probe is None:
         raise RunError("the probe printed no probe line")
+    try:
+        probe["processes"] = [_process(p) for p in probe["processes"]]
+    except (KeyError, TypeError, AttributeError) as e:
+        raise RunError(f"the probe's process list is unusable ({type(e).__name__})") from e
     return probe
+
+
+def _process(found: dict) -> dict:
+    """A process the probe found, with only its pid, its program's basename and why it
+    counts: its command line's arguments and its user can carry secrets, and go nowhere."""
+    words = str(found["args"]).split()
+    program = os.path.basename(words[0]) if words else ""
+    program = "".join(c for c in program if c.isprintable() and not c.isspace())[:64]
+    return {"pid": int(found["pid"]), "program": program or "?", "why": list(found["why"])}
 
 
 RELAY_EXIT_S = 20.0  # for our console relay to exit and free the UART after a session
@@ -571,7 +583,10 @@ def wait_relay_gone(board: Board, runner: Runner, pid: int) -> None:
 
 
 def _uart_holders(probe: dict) -> list[int]:
-    return [p["pid"] for p in probe["processes"] if any(" open" in w for w in p["why"])]
+    try:
+        return [p["pid"] for p in probe["processes"] if any(" open" in w for w in p["why"])]
+    except (KeyError, TypeError) as e:
+        raise RunError(f"the probe's process list is unusable ({type(e).__name__})") from e
 
 
 # one recording ------------------------------------------------------------------------
