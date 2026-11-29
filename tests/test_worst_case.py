@@ -46,6 +46,7 @@ def test_the_session_figure_is_its_opening_and_closing_limits() -> None:
     assert run.RELAY_WAIT_WORST_S == run.RELAY_EXIT_S + run.RELAY_POLL_S + 3 * c == 201.0
     opening = c + c + 3 * c + run.LISTEN_TIMEOUT_S + run.LOAD_TIMEOUT_S  # probe .. load
     closing = run.SAID_JOIN_S + run.DUPLEX_CLOSE_WORST_S + c + run.RELAY_WAIT_WORST_S
+    assert run.SESSION_CLOSE_WORST_S == closing == 316.0
     assert run.SESSION_WORST_S == opening + closing == 826.0
 
 
@@ -93,6 +94,7 @@ COUNTED = {
         "RELAY_POLL_S",
         "DUPLEX_CLOSE_WORST_S",
         "RELAY_WAIT_WORST_S",
+        "SESSION_CLOSE_WORST_S",
         "SESSION_WORST_S",
     },
     "demo_console": {
@@ -186,3 +188,16 @@ def test_an_uncounted_constant_fails_the_census() -> None:
     found = _census("demo_console", text.replace(old, "console.mode(NEW_LIMIT_S)", 1))
     assert "NEW_LIMIT_S" in found.names
     assert not found.names <= set().union(*(_known(k) for k in COUNTED))
+
+
+def test_the_documented_grace_period_is_the_session_close_and_the_release(script) -> None:
+    close = int(run.SESSION_CLOSE_WORST_S)
+    release = int(script.BROKER_TIMEOUT_S)
+    grace = close + release
+    for text in (
+        (ROOT / "docs" / "arty-boards.md").read_text(),
+        " ".join(script.__doc__.split()),
+    ):
+        text = " ".join(text.split())
+        assert f"up to {close} s" in text and f"up to {release} s" in text
+        assert f"must exceed {grace} s" in text

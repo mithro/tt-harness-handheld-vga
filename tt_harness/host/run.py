@@ -831,17 +831,16 @@ class _Listening:
 # The longest `demo_session` can take besides its body: opening (the activity check's probe,
 # the directory, the two uploads and their check, the relay's listening line, the load) and
 # closing (an ended relay's message, the relay's close, the removal, the wait for the relay
-# to exit). `scripts/demo_pool_run.py` adds `demo_console`'s figure for the body.
+# to exit; also what follows a stopped session). `scripts/demo_pool_run.py` adds
+# `demo_console`'s figure for the body.
+SESSION_CLOSE_WORST_S = SAID_JOIN_S + DUPLEX_CLOSE_WORST_S + COMMAND_TIMEOUT_S + RELAY_WAIT_WORST_S
 SESSION_WORST_S = (
     COMMAND_TIMEOUT_S
     + COMMAND_TIMEOUT_S
     + 3 * COMMAND_TIMEOUT_S
     + LISTEN_TIMEOUT_S
     + LOAD_TIMEOUT_S
-    + SAID_JOIN_S
-    + DUPLEX_CLOSE_WORST_S
-    + COMMAND_TIMEOUT_S
-    + RELAY_WAIT_WORST_S
+    + SESSION_CLOSE_WORST_S
 )
 
 

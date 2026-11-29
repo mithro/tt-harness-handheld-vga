@@ -30,7 +30,11 @@ through the fpgas.online broker (`BROKER`, its CLI) for the plan's estimate `CLA
 times over plus the last load's worst case (`claim_minutes`; the broker cannot extend a
 claim), and refuses to start without an idle claim. Every claim the broker names is released
 on every way out, an unusable answer, an exception or Ctrl-C included; one that cannot be
-released, or a claim whose state is unknown, is a loud WARNING and exit status 2. A load
+released, or a claim whose state is unknown, is a loud WARNING and exit status 2. SIGTERM
+and SIGHUP stop the run like Ctrl-C; the process then ends by that signal. After SIGTERM, the
+release follows session cleanup, which can take up to 316 s (`run.SESSION_CLOSE_WORST_S`),
+and the release itself up to 300 s (`BROKER_TIMEOUT_S`, with further signals ignored), so a
+supervisor's grace period must exceed 616 s. A load
 whose worst case (`load_worst_s`, the sum of its time limits) the claim's time left does not
 cover is not started: "claim too short".
 
