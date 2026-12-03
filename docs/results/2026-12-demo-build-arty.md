@@ -54,7 +54,10 @@ uv run python scripts/demo_pool_run.py run --board-id ps1:pi3 --known-hosts <fil
      `run_checks`.
 - The non-exact read-backs were then matched by `demo_pool_run.py longmatch`. It runs a
   [Verilator](https://www.veripool.org/verilator/) simulation of 12 s of each design's time,
-  302,100,000 clocks, whose first 6,000,000 clocks must equal the shared reference.
+  whose first 6,000,000 clocks must equal the shared reference:
+  - 302,100,000 clocks for the designs at 25.175 MHz;
+  - 300,000,000 clocks for the two at 25 MHz, `ttihp0p3/tt_um_algofoogle_fun_vga_clock` and
+    `ttihp25a/tt_um_algofoogle_vga`.
 
 ## Results
 
@@ -92,8 +95,22 @@ read-back is a 320x240 framebuffer, compared with the reference's frames decimat
 - Every design's picture moves, so a read-back taken past the shared reference's last frame
   cannot match it. The longmatch frames, 60 to 74, are 1.00 s to 1.24 s into the
   simulation at 59.9 Hz. Load 16 matched frame 8 of the reference.
-- The boot reports `sys_hz=50000000 clock_hz=25175000`. The clock achieved is
-  3,600,000,000/143 Hz (25,174,825 Hz), with `locked=1`.
+- Every boot reports `sys_hz=50000000`, and every `clock` line `locked=1`. The project clock
+  is per design:
+
+  | Design | Loads | `clock_hz` | Achieved (Hz) |
+  |---|---|---|---|
+  | `tt07/tt_um_tinytapeout_dvd_screensaver` | 1 to 2 | 25,175,000 | 3,600,000,000/143 |
+  | `tt08/tt_um_tinytapeout_logo_screensaver` | 3 to 4 | 25,175,000 | 3,600,000,000/143 |
+  | `ttihp26a/tt_um_urish_rings` | 5 to 8 | 25,175,000 | 3,600,000,000/143 |
+  | `ttihp0p3/tt_um_algofoogle_fun_vga_clock` | 9 to 10 | 25,000,000 | 25,000,000/1 |
+  | `ttihp25a/tt_um_algofoogle_vga` | 11 to 12 | 25,000,000 | 25,000,000/1 |
+  | `ttsky26a/tt_um_algofoogle_dottee` | 13 to 16 | 25,175,000 | 3,600,000,000/143 |
+  | `ttsky25a/tt_um_gamepad_pmod_demo` | 17 to 18 | 25,175,000 | 3,600,000,000/143 |
+  | `ttihp25a/tt_um_2048_vga_game` | 19 to 20 | 25,175,000 | 3,600,000,000/143 |
+
+  3,600,000,000/143 Hz is 25,174,825 Hz. Each value is the same in the boot line, the
+  `clock` line and the run record (`run.achieved_clock_hz`).
 - All four loads of each async-reset design give one at-speed CRC: `0x5bec0e5f` for rings
   and `0x17000d98` for dottee.
 
