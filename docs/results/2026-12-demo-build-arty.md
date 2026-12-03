@@ -227,5 +227,48 @@ before it:
   - The claim then expires by itself, within its length: 92 min for the full pool.
   - After SIGTERM, a supervisor's grace period must exceed 616 s: up to 316 s of session
     cleanup and up to 300 s for the release.
-- **Coverage.** One board, one run of each load. The read-back checks one framebuffer
-  (320x240, every second pixel and line) per load, plus two more on the gamepad design.
+
+## Established and not established
+
+Established, on this board, for the eight designs of the first pool:
+
+- Both toolchains' demo bitstreams configure, boot the SoC and run `demo.json`.
+- The project clock locks at the build's frequency, and the mode is `640x480@60`.
+- The project's `uo_out` over the at-speed span equals the simulation's, by CRC.
+- The read-back equals a lit frame of the simulation in 19 of the 20 loads. Load 16's
+  black picture matches a black frame (see Results).
+- The gamepad path: a `demo.json` step and a console press both reach the project.
+- Async-reset designs give the same at-speed CRC on every load.
+
+Not established:
+
+- **Other boards and conditions.** One board, `ps1:pi3`, one run of each load. Room
+  temperature: not measured (remote board on `ps1.fpgas.online`).
+- **At speed with changing inputs.** The at-speed check covers 6,000,000 project clocks
+  under fixed inputs: about 0.24 s, with `ui_in` and `uio_in` held at their values before
+  the first clock ([`tt_harness/reference.py`](../../tt_harness/reference.py)). Inputs
+  changed only in the gamepad check, which compares pictures, not a CRC.
+- **The whole picture.** The framebuffer is quarter size, 320x240: every second pixel of
+  every second line. One frame is read per load, plus two more on the gamepad design.
+- **Audio.** Simulated only
+  ([`tests/test_audio.py`](../../tests/test_audio.py)). The Arty demo build has no audio
+  output ([`tt_harness/boards/arty_demo.py`](../../tt_harness/boards/arty_demo.py),
+  `with_audio=False`).
+- **Seven-segment.** Simulated only
+  ([`tests/test_sevenseg.py`](../../tests/test_sevenseg.py)). Every load read the duty
+  values over the console (`seg`) into its run record, with `sevenseg_error` 0, but nothing
+  compares them with a reference.
+
+## What remains for Game Bub
+
+Plan 3 ([plan 2, "Not in this plan"](../superpowers/plans/2026-11-25-plan-2-core-soc-arty-demo.md);
+[spec, "Game Bub board layer"](../superpowers/specs/2026-11-23-tt-harness-handheld-vga-design.md)):
+
+- the display: scan-out to the 480x800 portrait LCD ([`docs/gamebub-hardware.md`](../gamebub-hardware.md));
+- sound: the audio filter's output as I2S to the DAC;
+- the MCU link in the Game Bub build, with its CPU-side mailboxes;
+- the `0xF2` overlay, which the firmware's menus need;
+- the core package, `/cores/<Author.Name>/` with `core.json` and the `.bit`;
+- builds for the Game Bub's FPGA, the XC7A100T, not the Arty's XC7A35T;
+- a reachable Game Bub, which plan 2 leaves to the owner: without one, all of this is
+  simulation only.
