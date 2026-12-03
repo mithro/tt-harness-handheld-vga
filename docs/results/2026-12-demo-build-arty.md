@@ -152,7 +152,7 @@ The first attempt, at 02:44 UTC, stopped at load 1 (dvd_screensaver, Vivado) wit
 `ConsoleError: no answer: no boot report within 30 s`. The claim was released and no other
 load ran.
 
-- **The board worked.** Its console shows the whole boot, all by `t_ms=241`:
+- **The board worked.** Its console log showed the whole boot, all by `t_ms=241`:
   - `boot project=…`;
   - `demo ok`;
   - `atspeed … status=ok`;
@@ -166,8 +166,22 @@ load ran.
   - [`tests/test_demo_console.py`](../../tests/test_demo_console.py)
     `test_the_boot_line_is_found_after_configuration_noise` feeds the 91 bytes seen, and the
     same bytes split by a newline. Both cases fail against the old behaviour.
-- **The rerun.** 20 of 20 loads found their boot line. The firmware and bitstreams did not
-  change.
+- **The rerun did not exercise the fix.** 20 of 20 loads found their boot line, but none of
+  the 20 console logs has any byte before `boot project=`. The noise did not come back, so
+  the fix is covered only by the unit test, which uses the exact 91 bytes seen. The firmware
+  and bitstreams did not change.
+- **What is left of the first attempt.** The runner writes each load's console to
+  `work/demo-pool/<shuttle>/<macro>/run-<toolchain>-<k>/console.log`, so the rerun's load 1
+  overwrote the first attempt's log. "The board worked" above was read from that log before
+  it was overwritten, and cannot be checked again. What remains:
+  - the run log's section for the attempt: the claim, the `ConsoleError` and the release;
+  - the 91-byte prefix, as hex in a local log and as `CONFIG_NOISE` in
+    [`tests/test_demo_console.py`](../../tests/test_demo_console.py).
+
+  The run log and the prefix log are in the worktree's `tmp/`, which is not committed.
+- **A rerun overwrites the evidence of a failed run.** This is a gap in the runner
+  ([`scripts/demo_pool_run.py`](../../scripts/demo_pool_run.py)), not fixed here: a failed
+  load's run directory should be kept under its own name before the load is run again.
 
 Every place the host waits for a line the board sends on its own, and whether noise can come
 before it:
