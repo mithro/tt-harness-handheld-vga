@@ -32,6 +32,30 @@ marks; neither keeps a second list of names.
 - Every other path between `sys` and `project` fails the build, in both flows.
 - `osc` (the 100 MHz oscillator) clocks only the divider that makes `sys`: `osc` and `sys`
   are related, their paths are timed at the real edge spacing, and they are not a crossing.
+- A clock the project derives from one of its own flip-flops on `project` (a root, such as
+  `ttsky26a/tt_um_algofoogle_dottee`'s `vsync` clocking its frame counter) is in the
+  **project family** with `project`. The rule for crossings is exactly this:
+  - a path between two clocks of the project family is not a crossing. It is timed as the
+    compare build times pclk and its project clocks
+    ([`tt_harness/project_clocks.py`](../tt_harness/project_clocks.py)):
+    - in Vivado, by the root's generated clock (`-edges {1 3 5}` for a `register` root,
+      `-divide_by 1` for a `derived` one) and `project_clocks.vivado_constraints`' bounds;
+    - in openXC7, against one project period, or half of it when either clock has a
+      falling-edge user or the root is not of the `register` class. This budget is a
+      limitation, recorded in every openXC7 build record with a derived clock
+      (`demo_build.LIMIT_DERIVED_CLOCK`): "openXC7: derived clock on general routing: root
+      insertion delay and skew not included in the family-path budget; hold not checked".
+      Vivado times the root's generated clock with its insertion delay and is not affected;
+  - every path between a clock of the project family and `sys` or `osc` is a crossing,
+    unchanged. It must start at a `tt_cdc` `source` register and end at a `sync` one, at
+    the budget, in both flows. A derived-to-sys path with no mark fails the build
+    (`test_a_path_from_a_derived_clock_to_sys_is_still_a_crossing` and
+    `test_vivado_still_refuses_an_unmarked_path_from_a_derived_clock_to_sys` in
+    [`tests/test_demo_build.py`](../tests/test_demo_build.py)).
+- A root must come from the project clock and be signed off by
+  `project_clocks.classify`. A root on a flip-flop clocked by `sys`, a top-level input, a
+  flip-flop with an asynchronous set or clear, or any other logic fails the build, in both
+  flows.
 - The framebuffer (`Framebuffer` in `vga.py`, written in `project`, read in `sys`) must be
   block RAM, whose two ports are clocked separately: in distributed RAM the read would be
   an unsynchronised path from `project`, which the crossing check refuses.

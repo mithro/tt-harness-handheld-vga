@@ -452,6 +452,7 @@ def _cmd_build_demo(args: argparse.Namespace) -> int:
         text = e.args[0] if isinstance(e, KeyError) else e
         print(f"{where}: {step}: {text}", file=sys.stderr)
         return 1
+    print(f"{where}: {'reusing' if result.reused else 'built'} {result.bitstream}", file=sys.stderr)
     print(f"project clock: {float(result.achieved_clock_hz):.3f} Hz", file=sys.stderr)
     for name, d in sorted(result.timing.items()):
         print(f"{name}: {build.describe(d)}, {'met' if d.met else 'NOT MET'}", file=sys.stderr)
@@ -740,6 +741,10 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
             atspeed_clocks=ref.clocks,
             jobs=args.jobs,
             sources=sources,
+        )
+        print(
+            f"{where}: {'reusing' if built.reused else 'built'} {built.bitstream}",
+            file=sys.stderr,
         )
         step = "run"
         out_dir = args.out_dir or (

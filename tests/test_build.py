@@ -472,9 +472,12 @@ def test_tool_versions_are_the_tools_own_words(
         "nextpnr-xilinx": "nextpnr-xilinx -- Next Generation Place and Route (Version 9.9)\n",
         "vivado": "vivado v2099.1 (64-bit)\nTool Version Limit: 2099.11\nSW Build 42 on today\n",
     }
+    # nextpnr-xilinx 0.8.2 prints its `--version` banner on standard error, not output.
+    on_stderr = {"nextpnr-xilinx"}
     for name, text in banners.items():
         tool = bin_dir / name
-        tool.write_text(f"#!/bin/sh\nprintf '%s' '{text}'\n")
+        redirect = " >&2" if name in on_stderr else ""
+        tool.write_text(f"#!/bin/sh\nprintf '%s' '{text}'{redirect}\n")
         tool.chmod(0o755)
     settings = tmp_path / "settings64.sh"
     settings.write_text(f'PATH="{bin_dir}:$PATH"\n')
@@ -1311,7 +1314,7 @@ def test_prepack_counts_a_self_connection_as_an_intra_clock_path() -> None:
     # The same walk reports what drives each project clock.
     assert "tt-harness clock root: slow\n" in plain
     assert "tt-harness clock contributor: slow FDRE pclk rising direct no-async\n" in plain
-    assert pc.classify(pc.parse_roots(plain))["slow"].kind == "register"
+    assert pc.classify(pc.parse_roots(plain), "pclk")["slow"].kind == "register"
 
 
 def test_requirement_ns() -> None:

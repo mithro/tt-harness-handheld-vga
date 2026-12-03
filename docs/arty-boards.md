@@ -148,3 +148,9 @@ The runs themselves are in `docs/results/2026-11-first-hardware-run.md`. About t
   activity LED going out when a frame ends is measurable.
 - **State left.** After a run the last bitstream loaded stays in the FPGA until someone
   loads another or the board loses power; there is no earlier state to restore.
+
+## Stopping a pool run
+
+After SIGTERM, [`scripts/demo_pool_run.py`](../scripts/demo_pool_run.py) releases the
+board's claim only after session cleanup, which can take up to 316 s, plus up to 300 s for
+the release, so a supervisor's grace period must exceed 616 s.

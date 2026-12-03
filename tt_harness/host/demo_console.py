@@ -63,6 +63,7 @@ COMMAND_TIMEOUT_S = 10.0
 FB_FRAME_WAIT_S = 1.0  # the firmware waits for two frame ends before it sends
 MODE_WAIT_S = 5.0  # for the firmware's first steady measurement after the release
 MODE_POLL_S = 0.1
+_BOOT_LINE = "boot project="  # the start of the firmware's first line
 SEGMENTS = core.SEGMENTS
 LOG_NAME = "console.log"
 PNG_NAME = "framebuffer.png"
@@ -319,8 +320,11 @@ class Console:
         must come within `check_s` of `demo ok`."""
         deadline = self.deadline(timeout_s)
         what = f"no boot report within {timeout_s:.0f} s"
-        while not (line := self._line(deadline, what)).startswith("boot "):
+        # The UART carries noise while the FPGA is configured, with no newline after it: the
+        # boot line is found where it starts, not only at the start of a line.
+        while (at := (line := self._line(deadline, what)).rfind(_BOOT_LINE)) < 0:
             pass
+        line = line[at:]
         keys = ("project", "sys_hz", "clock_hz", "fb_width", "fb_height", "demo_json_bytes")
         f = _fields(line, keys)
         head = [f["project"]] + [_int(f[k], line) for k in keys[1:]]
@@ -465,6 +469,29 @@ class Console:
         if not self._end("fb", self._line(deadline, "fb: no ok")):
             raise ConsoleError("fb: no ok after the block")
         return picture
+
+
+# The longest `wait_mode(console, MODE_WAIT_S)` can take: its deadline, a last pause, and
+# the poll that starts before the deadline and the one after the pause.
+MODE_WORST_S = MODE_WAIT_S + MODE_POLL_S + 2 * COMMAND_TIMEOUT_S
+
+
+def fb_timeout_s(width: int, height: int) -> float:
+    """The time limit of one framebuffer read-back of `width` x `height`: the block at the
+    console's baud half as long again, the firmware's wait for two frame ends, a command."""
+    return (width * height + 64) * 10 / BAUD * 1.5 + FB_FRAME_WAIT_S + COMMAND_TIMEOUT_S
+
+
+def boot_worst_s(build: DemoBuildResult) -> float:
+    """The longest `wait_boot` can take in `run_checks`: `BOOT_TIMEOUT_S` up to `demo ...`,
+    the boot at-speed check's `boot_check_wait_s`, and `BOOT_TIMEOUT_S` again after it."""
+    return 2 * BOOT_TIMEOUT_S + boot_check_wait_s(build)
+
+
+def checks_worst_s(build: DemoBuildResult, fb_size: tuple[int, int]) -> float:
+    """The longest `run_checks` can take, in firmware seconds: the boot, `seg`, `state`,
+    the mode (`MODE_WORST_S`), `atspeed` and the read-back of a `fb_size` framebuffer."""
+    return boot_worst_s(build) + 3 * COMMAND_TIMEOUT_S + MODE_WORST_S + fb_timeout_s(*fb_size)
 
 
 def wait_mode(console: Console, wait_s: float) -> Mode:
@@ -621,9 +648,8 @@ def run_checks(
                     atspeed = _inconclusive(f"the at-speed check gave no CRC: {e}")
                 else:
                     atspeed = _atspeed_verdict(boot.check, n, crc, None, span, build)
-            fb_s = (boot.fb_width * boot.fb_height + 64) * 10 / BAUD
             try:
-                picture = console.fb(fb_s * 1.5 + FB_FRAME_WAIT_S + COMMAND_TIMEOUT_S)
+                picture = console.fb(fb_timeout_s(boot.fb_width, boot.fb_height))
             except (ConsoleError, BlockError) as e:
                 match = readback.unusable(f"no usable framebuffer: {e}")
             else:

@@ -37,7 +37,7 @@ tt-harness clock contributor: project/nq_reg/Q FDRE pclk falling direct no-async
 
 
 def _classify(text: str) -> dict[str, pc.Classified]:
-    return pc.classify(pc.parse_roots(text))
+    return pc.classify(pc.parse_roots(text), "pclk")
 
 
 def _one(*contributors: str) -> pc.Classified:
@@ -188,7 +188,9 @@ SETTLE_2_PCLK_PERIOD_NS = 60.0
 
 
 def _tcl(text: str) -> str:
-    return pc.vivado_constraints(pc.parse_roots(text), "pclk_bufg/O", SETTLE_2_PCLK_PERIOD_NS)
+    return pc.vivado_constraints(
+        pc.parse_roots(text), "pclk_bufg/O", SETTLE_2_PCLK_PERIOD_NS, "pclk"
+    )
 
 
 def test_vivado_constraints_for_register_roots() -> None:
@@ -375,3 +377,53 @@ def test_through_logic_reason_names_the_gate() -> None:
     assert c.reason == (
         "a flip-flop clocked by pclk through logic, whose other inputs are not examined, drives it"
     )
+
+
+# The reference clock's name (the demo build's is `project`) -------------------------------------
+
+DOTTEE = (
+    "tt-harness clock root: project/hvsync_gen/vsync_reg/Q\n"
+    "tt-harness clock contributor: project/hvsync_gen/vsync_reg/Q FDRE project rising direct "
+    "no-async\n"
+)
+
+
+def test_classify_reads_the_reference_clock_by_its_name() -> None:
+    roots = pc.parse_roots(DOTTEE)
+    found = pc.classify(roots, "project")["project/hvsync_gen/vsync_reg/Q"]
+    assert (found.kind, found.from_pclk, found.signed_off) == ("register", True, True)
+    assert found.reason == "a flip-flop clocked on project rising edges drives it"
+    # Under the compare build's name the same facts name an unknown clock: not signed off.
+    assert pc.classify(roots, "pclk")["project/hvsync_gen/vsync_reg/Q"].kind == "unclassified"
+
+
+def test_vivado_constraints_relate_the_named_reference_clock() -> None:
+    falling = DOTTEE.replace("FDRE project rising", "FDRE project falling")
+    tcl = pc.vivado_constraints(pc.parse_roots(falling), "bufgce/O", 40.0, "project")
+    assert "-source [get_pins bufgce/O] $tt_root(0)" in tcl
+    assert "set_max_delay 20.000 -from [get_clocks project] -to [get_clocks project_clk0]" in tcl
+    assert "pclk" not in tcl
+
+
+def test_command_line_takes_the_reference_clock_as_a_fifth_argument(tmp_path: Path) -> None:
+    facts = tmp_path / "clock-roots.txt"
+    facts.write_text(DOTTEE)
+    out = tmp_path / "project-clocks.tcl"
+    cmd = [sys.executable, "-I", str(Path(pc.__file__)), str(facts), str(out), "b/O", "40.0"]
+    subprocess.run([*cmd, "project"], check=True, env={})
+    assert out.read_text() == pc.vivado_constraints(pc.parse_roots(DOTTEE), "b/O", 40.0, "project")
+    extra = [*cmd, "project", "extra"]
+    done = subprocess.run(extra, check=False, capture_output=True, text=True, env={})
+    assert done.returncode != 0 and "too many arguments" in done.stderr
+
+
+def test_the_root_scripts_name_the_given_clocks() -> None:
+    tcl = pc.vivado_roots_tcl(Path("/r.txt"), "project", "bufgce/O", "sys")
+    assert "set tt_facts [open {/r.txt} w]" in tcl
+    assert "set tt_pclk_pin [get_pins bufgce/O]" in tcl
+    assert "[lsearch -exact $clocks project] >= 0" in tcl and "set clock project\n" in tcl
+    assert "pclk]" not in tcl
+    py = pc.nextpnr_roots("project", "PROJECT_NET_EXPR", "sys", "SYS_NET_EXPR")
+    assert "PCLK_NET = PROJECT_NET_EXPR\n" in py and "SYS_NET = SYS_NET_EXPR\n" in py
+    assert '        return "project"\n' in py
+    compile(py, "<nextpnr_roots>", "exec")

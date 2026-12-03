@@ -377,13 +377,14 @@ class FakeDuplex:
         if not self.started:
             self.started = True
             self.host.events.append(("expect", "listening"))
-            listening = {"uart": UART, "baud": 115200, "stale_bytes": 0}
+            listening = {"uart": UART, "baud": 115200, "stale_bytes": 0, "pid": self.host.relay_pid}
             return BANNER + f"TTHR listening {json.dumps(listening)}\n".encode()
         return self.host.firmware.read(timeout_s) if self.host.loaded else b""
 
     def close(self) -> None:
         self.host.events.append(("close",))
         self.closed = True
+        self.host.relay_closed()
 
 
 class DemoHost(FakeHost):
@@ -394,6 +395,7 @@ class DemoHost(FakeHost):
     def duplex(self, argv):
         argv = list(argv)
         self.events.append(("duplex", argv))
+        self.relay_started()
         return FakeDuplex(self, argv)
 
 
@@ -412,6 +414,83 @@ def test_run_demo_loads_after_the_console_listens_and_cleans_up(tmp_path: Path) 
     assert ("close",) in host.events
     assert host.dirs == set(), "the remote directory is removed"
     assert host.files == {}
+
+
+def test_a_demo_session_keeps_the_console_open_for_more_commands(tmp_path: Path) -> None:
+    # The pool run's gamepad check: run_checks, then more commands on the same load.
+    host = DemoHost(FakeFirmware())
+    with run.demo_session(build_result(tmp_path), BOARD, runner=host) as console:
+        result = demo_console.run_checks(console, build_result(tmp_path), reference(), tmp_path)
+        assert result.atspeed.kind == "exact"
+        pressed = console.press((("a",),), 250, 1.0)
+        assert pressed.gamepad == gamepad_bits((("a",),))
+        assert ("close",) not in host.events
+    assert host.events.count(("close",)) == 1
+    assert sum(1 for e in host.events if e[0] == "run" and "openFPGALoader" in e[1]) <= 1
+    assert host.dirs == set() and host.files == {}
+
+
+def test_a_demo_session_cleans_up_when_its_body_fails(tmp_path: Path) -> None:
+    host = DemoHost(FakeFirmware())
+    with (
+        pytest.raises(RuntimeError, match="body"),
+        run.demo_session(build_result(tmp_path), BOARD, runner=host),
+    ):
+        raise RuntimeError("body failed")
+    assert ("close",) in host.events and host.dirs == set()
+
+
+def _session_ends(host: DemoHost, tmp_path: Path) -> None:
+    with run.demo_session(build_result(tmp_path), BOARD, runner=host):
+        pass
+
+
+def test_a_session_ends_only_once_its_relay_has_exited_and_the_uart_is_free(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    # The relay is still running for three checks after its session closed it, holding
+    # the UART: the session waits, it does not end with our own relay on the UART.
+    host = DemoHost(FakeFirmware())
+    host.relay_lingers, host.relay_holds_uart = 3, True
+    _session_ends(host, tmp_path)
+    assert not host.relay_alive
+    checks = [e for e in host.events if e[0] == "run" and e[1][0] == "kill"]
+    assert [c[1] for c in checks] == [["kill", "-0", "4242"]] * 4  # alive x3, then gone
+    # The next load's activity check therefore sees no process of ours: not busy.
+    assert not run.board_activity(BOARD, host).busy
+
+
+def test_a_relay_that_does_not_exit_is_stopped_then_reported(tmp_path: Path, monkeypatch) -> None:
+    clock = iter(range(10_000))
+    monkeypatch.setattr(run.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    host = DemoHost(FakeFirmware())
+    host.relay_lingers = None  # until it is killed
+    _session_ends(host, tmp_path)
+    assert ("run", ["kill", "4242"]) in host.events and not host.relay_alive
+
+    host = DemoHost(FakeFirmware())
+    host.relay_lingers = None
+    real_run = host.run
+
+    def deaf(argv, **kw):  # a relay that ignores SIGTERM
+        if list(argv)[:1] == ["kill"] and list(argv)[1] != "-0":
+            host.events.append(("run", list(argv)))
+            return run.Result(0, b"", b"")
+        return real_run(argv, **kw)
+
+    host.run = deaf
+    with pytest.raises(run.RunError, match=r"our console relay \(pid 4242\) .* did not exit"):
+        _session_ends(host, tmp_path)
+
+
+def test_a_relay_line_without_a_pid_is_refused(tmp_path: Path) -> None:
+    host = DemoHost(FakeFirmware())
+    host.relay_pid = "4242"  # not a number
+    with pytest.raises(run.RunError, match="no pid"):
+        _session_ends(host, tmp_path)
+    assert host.dirs == set()
 
 
 def test_run_demo_refuses_a_busy_board(tmp_path: Path) -> None:
@@ -536,6 +615,7 @@ def test_cli_run_demo_prints_the_verdicts(tmp_path: Path, monkeypatch, capsys) -
     assert doc["sevenseg"]["error"] == 0
     assert doc["mode"]["name"] == "640x480@60"
     assert "SEVENSEG" not in err
+    assert f"run-demo: {ID}: built " in err
 
 
 def test_cli_run_demo_shows_sevenseg_error_loudly(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -665,6 +745,27 @@ def test_the_boot_line_is_read_within_the_check_s_time_limit(tmp_path: Path) -> 
     fw = FakeFirmware(boot=boot_ok(f"atspeed t_ms=158900 clocks={n} status=ok crc=0x00000001\n"))
     boot = Console(fw, time_scale=1.0).wait_boot(1.0, want)
     assert boot.check == demo_console.BootCheck(158900, n, "ok", 1, None)
+
+
+# The 91 bytes the UART carried before the boot line on ps1:pi3, 2026-12-03 (the FPGA being
+# configured), with no newline after them.
+CONFIG_NOISE = bytes.fromhex(
+    "e77b6b5b6c78804204a318eca204a28c6231e423678c6631e42310878b1b1b97b9e703996c179c40098423"
+    "10e7636b1bde9c40c164a38c631974a318e39a0422388b1303d9def42d038b99c17098e31bc88c2d0b689c"
+    "40f9f39bc1"
+)
+
+
+@pytest.mark.parametrize(
+    "noise", [CONFIG_NOISE, CONFIG_NOISE[:40] + b"\n" + CONFIG_NOISE[40:]], ids=["one", "two"]
+)
+def test_the_boot_line_is_found_after_configuration_noise(tmp_path: Path, noise) -> None:
+    assert len(CONFIG_NOISE) == 91 and b"\n" not in CONFIG_NOISE
+    fw = FakeFirmware()
+    fw.out[:0] = noise  # in one line with the boot line, or with a line of its own before
+    result = checks(tmp_path, fw)
+    assert result.boot.project == ID and result.boot.check.status == "ok"
+    assert result.atspeed.kind == "exact"
 
 
 def test_a_boot_line_that_never_comes_is_a_console_error() -> None:

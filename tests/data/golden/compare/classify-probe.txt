@@ -1,0 +1,4 @@
+project/div_reg/Q: Classified(kind='register', reason='a flip-flop clocked on pclk rising edges drives it', from_pclk=True, gate_of=1, assumption=None)
+project/capg[1]_i_1/O: Classified(kind='register', reason='a gate of 2 flip-flops clocked on pclk rising edges drives it', from_pclk=True, gate_of=2, assumption=None)
+project/div2_reg/Q: Classified(kind='register', reason='a flip-flop clocked on pclk rising edges drives it', from_pclk=True, gate_of=1, assumption=None)
+project/r2_reg/Q: Classified(kind='register', reason='a flip-flop clocked on pclk rising edges drives it', from_pclk=True, gate_of=1, assumption=None)

@@ -1,0 +1,9 @@
+tt-harness clock root: project/div_reg/Q
+tt-harness clock contributor: project/div_reg/Q FDRE pclk rising direct no-async
+tt-harness clock root: project/capg[1]_i_1/O
+tt-harness clock contributor: project/capg[1]_i_1/O FDRE pclk rising direct no-async
+tt-harness clock contributor: project/capg[1]_i_1/O FDRE pclk rising direct no-async
+tt-harness clock root: project/div2_reg/Q
+tt-harness clock contributor: project/div2_reg/Q FDRE root:project/div_reg/Q rising direct no-async
+tt-harness clock root: project/r2_reg/Q
+tt-harness clock contributor: project/r2_reg/Q FDRE pclk rising direct no-async

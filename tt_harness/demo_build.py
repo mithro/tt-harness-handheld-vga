@@ -43,6 +43,14 @@ The gates, each of which fails the build:
      from (`tt_harness.demo_netlist.netlist_crossings`). A block RAM's ports each belong to their own clock, so the
      framebuffer (written in `project`, read in `sys`) passes only as block RAM; as
      distributed RAM its read would be an unmarked path from `project`.
+   - The project family: a clock the project derives from its own flip-flop on `project`
+     (a root, `project_clkN`) is one family with `project`. A path between two clocks of
+     the family is not a crossing: it is timed as the compare build times its project
+     clocks (`tt_harness.project_clocks`; Vivado by the root's generated clock and its
+     bounds, nextpnr against one project period, half of it with a falling-edge user or a
+     root not of the `register` class). Every path between a clock of the family and `sys`
+     or `osc` is a crossing as above. A root must be signed off by
+     `project_clocks.classify`; any other clock source is an unconstrained domain.
 4. The project's inputs (`tt_harness.input_gate`): each a constant or the direct output of a
    flip-flop on the project clock (the BUFGCE output, reached from MMCME2_ADV.CLKOUT0).
 5. The part: LUT, FF and block RAM tiles within the XC7A35T's (`arty_demo.PART_LIMITS`,
@@ -73,28 +81,42 @@ MMCM in use.
 Files under `out_dir`: `build.log` (every tool's output and the gates' findings), `litex/`
 (the generated SoC: `gateware/arty_demo.v`, the memory init files, `software/` with the
 firmware), `pins.xdc`, the scripts and reports of the flow, and on success `arty_demo.bit`
-and its record `arty_demo.build.json`: the project and its commit, the SHA-256 of
-`demo.json`, the firmware and the bitstream, the board, toolchain and part, `clock_hz` and
-the achieved clock (a fraction), `mmcm` (the setting; null with the clock stopped),
-`timing`, `crossings`, `feedback_source`, `input_drivers`, `resources`, `limitations`,
-`source_rewrites`, `prescreen_flagged`, `atspeed_clocks` and the tt-harness version. A running Vivado build adds `mmcm_readback`:
+and its record `arty_demo.build.json`: the identity (`build_identity`: the project, its
+commit and sources, the SHA-256 of `demo.json`, the board, toolchain and part,
+`atspeed_clocks`, the harness, tool and package versions), the SHA-256 of the firmware and
+the bitstream, `clock_hz` and the achieved clock (a fraction), `mmcm` (the setting; null
+with the clock stopped), `timing`, `crossings`, `feedback_source`, `input_drivers`,
+`resources`, `limitations`, `source_rewrites`, `language` and `prescreen_flagged`. A
+running Vivado build adds `mmcm_readback`:
 the routed MMCM's `COMPENSATION`, `DIVCLK_DIVIDE`, `CLKFBOUT_MULT_F`, `CLKOUT0_DIVIDE_F` and
 `CLKIN1_PERIOD` as Vivado reads them back; it is absent from every other build.
+
+Reuse. The record starts with the build's identity (`build_identity`): everything that
+decides the bitstream. `build` called again with an identity equal to the recorded one, and
+a bitstream that still hashes to the recorded `bitstream_sha256`, builds nothing and returns
+the recorded result (`DemoBuildResult.reused`); any difference, a missing or unreadable
+record, or a changed bitstream is a full build. There is no switch: the identity alone
+decides.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import subprocess
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
+from importlib import metadata
 from pathlib import Path
 
 from tt_harness import __version__, input_gate, mmcm_fasm, pool, prescreen, tools, verilate
+from tt_harness import build as compare_build
 from tt_harness import clock_build as cb
+from tt_harness import project_clocks as pc
 from tt_harness.boards import arty_demo
 from tt_harness.build import (
     CHIPDB,
@@ -132,7 +154,7 @@ from tt_harness.demo_netlist import (
 from tt_harness.demo_scripts import PREPACK, vivado_constraints, vivado_facts
 from tt_harness.fetch import Sources
 from tt_harness.manifest import Project
-from tt_harness.soc import core
+from tt_harness.soc import core, firmware
 
 BOARDS = {arty_demo.NAME: arty_demo}
 TOOLCHAINS = ("openxc7", "vivado")
@@ -161,6 +183,10 @@ LIMIT_CROSS = (
 LIMIT_ASYNC_REG = (
     "openXC7: ASYNC_REG is not passed to nextpnr-xilinx, which does not place synchroniser "
     "flops together"
+)
+LIMIT_DERIVED_CLOCK = (
+    "openXC7: derived clock on general routing: root insertion delay and skew not included in "
+    "the family-path budget; hold not checked"
 )
 LIMIT_STOPPED_CLOCK = (
     "clock_hz 0: the 0.1% project clock check does not apply (the project clock is stopped: "
@@ -208,6 +234,9 @@ class DemoBuildResult:
     limitations: Limitations = ()
     language: str = VERILOG
     source_rewrites: tuple[tuple[str, int], ...] = ()
+    # True when `build` found this build already made with the same identity and built
+    # nothing (`reusable`); every other field is then the record's.
+    reused: bool = False
 
 
 # Pure checks (tested on saved report fragments) -------------------------------------------------
@@ -327,6 +356,11 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
     if bad:
         raise TimingError(f"unconstrained: Vivado check_timing reports {bad}", log)
     want = {d: 1000.0 / mhz for d, mhz in expected_mhz(achieved).items()}
+    roots = _vivado_roots(text, achieved, log)
+    for name, root in roots.items():
+        # `register`: -edges {1 3 5} of the project clock, twice its period; `derived`:
+        # -divide_by 1, its period (`project_clocks.vivado_constraints`).
+        want[name] = want[PROJECT] * (2 if root.classified.kind == pc.REGISTER else 1)
     clocks = {m["name"]: (float(m["period"]), m["gen"] == "1") for m in _V_CLOCK.finditer(text)}
     slacks: dict[tuple[str, str], float | None] = {}
     for m in _V_SLACK.finditer(text):
@@ -355,9 +389,10 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             constraint_mhz=1000.0 / period,
             achieved_mhz=1000.0 / (period - wns),
             met=wns >= 0 and whs >= 0,
-            kind="project" if name == PROJECT else "sys",
+            kind="project" if in_project_family(name) else "sys",
             setup_slack_ns=wns,
             hold_slack_ns=whs,
+            **(roots[name].fields() if name in roots else {}),
         )
     missing = [d for d in want if d not in clocks]
     if missing:
@@ -369,9 +404,17 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
         raise TimingError("Vivado: the crossing report is incomplete (no end line)", log)
     rows, counts, worst = [], {}, {}
     synchronous: dict[str, tuple[float, float]] = {}
+    family: dict[str, tuple[float, float]] = {}
     for m in _V_CROSS.finditer(text):
         key = f"{m['a']}->{m['b']}"
         req, slack = float(m["req"]), float(m["slack"])
+        if in_project_family(m["a"]) and in_project_family(m["b"]):
+            # Timed by the clocks' waveforms and project_clocks' bounds, not a crossing.
+            if req == float("inf"):
+                raise TimingError(f"unconstrained: {key} {m['start']} -> {m['end']}", log)
+            if key not in family or slack < family[key][0]:
+                family[key] = (slack, req)
+            continue
         if {m["a"], m["b"]} == SYNCHRONOUS:
             if key not in synchronous or slack < synchronous[key][0]:
                 synchronous[key] = (slack, req)
@@ -413,6 +456,15 @@ def parse_vivado(text: str, achieved: Fraction, log: Path) -> tuple[dict, dict[s
             achieved_mhz=None,
             met=slack >= 0,
             kind="sys",
+            setup_slack_ns=slack,
+            requirement_ns=req,
+        )
+    for key, (slack, req) in sorted(family.items()):
+        timing[key] = TimingDomain(
+            constraint_mhz=1000.0 / req,
+            achieved_mhz=None,
+            met=slack >= 0,
+            kind="project",
             setup_slack_ns=slack,
             requirement_ns=req,
         )
@@ -473,6 +525,139 @@ _N_DELAY = re.compile(
 _N_ROUTED = "Info: Routing complete."
 
 
+# Clocks the project derives from its own flip-flops (roots) --------------------------------
+
+
+# A root's domain: `tt_harness.project_clocks.clock_name`, numbered in the order the tool's
+# script found them.
+_ROOT_DOMAIN = re.compile(r"^project_clk\d+$")
+
+
+def in_project_family(domain: str) -> bool:
+    """`project` and every clock the project derives from it: one family, timed as the
+    compare build times pclk and its project clocks; never a crossing among themselves."""
+    return domain == PROJECT or bool(_ROOT_DOMAIN.match(domain))
+
+
+@dataclass(frozen=True)
+class Root:
+    """A clock the project derives from the project clock, and where its edges can fall."""
+
+    source: str  # the root: Vivado's pin, nextpnr's net
+    classified: pc.Classified
+    falling_users: bool = False  # openXC7: cells on its falling edge
+    half_cycle: bool = False  # openXC7: cells on both edges (constrained at twice)
+
+    def fields(self) -> dict:
+        """The `TimingDomain` fields of its domain."""
+        c = self.classified
+        return {
+            "root_kind": c.kind,
+            "root_reason": c.reason,
+            "root_gate_of": c.gate_of,
+            "half_cycle": self.half_cycle,
+        }
+
+
+def classify_roots(text: str, sources: dict[str, str], log: Path) -> dict[str, pc.Classified]:
+    """Each root domain's class (`project_clocks.classify`, the reference clock `project`)
+    from the facts in `text`. `TimingError` unless the facts are for exactly these roots and
+    every one is signed off: an unclassified root's timing would be an assumption."""
+    facts = pc.classify(pc.parse_roots(text), PROJECT)
+    if sorted(facts) != sorted(sources.values()):
+        raise TimingError(
+            f"unconstrained: the clocks the project makes ({sorted(sources.values())}) are not "
+            f"the ones the facts describe ({sorted(facts)})",
+            log,
+        )
+    out = {}
+    for domain, source in sources.items():
+        found = facts[source]
+        if not found.signed_off:
+            raise TimingError(
+                f"unconstrained: {domain}, the clock {source} the project makes, is "
+                f"{found.kind}: {found.reason}",
+                log,
+            )
+        out[domain] = found
+    return out
+
+
+def family_budget_ns(
+    achieved: Fraction, roots: Iterable[Root | None], project_falling: bool
+) -> float:
+    """The budget of a path between two clocks of the project family, as the compare build
+    budgets one between pclk and a project clock: one project period, or half of it when
+    either clock has a falling-edge user or is not of the `register` class."""
+    period = float(Fraction(10**9) / Fraction(achieved))
+    half = project_falling or any(
+        r is not None and (r.falling_users or r.classified.kind != pc.REGISTER) for r in roots
+    )
+    return period / 2 if half else period
+
+
+_N_ROOT = re.compile(
+    r"^tt-harness clock: domain (?P<domain>project_clk\d+) net '(?P<net>.*)' [\d.]+ MHz "
+    r"\(root driven by \S+ rising (?P<rise>\d+) falling (?P<fall>\d+)(?P<half> half-cycle)?\)",
+    re.MULTILINE,
+)
+_N_PROJECT_USERS = re.compile(
+    r"^tt-harness project clock users: net '.*' rising \d+ falling (?P<fall>\d+)$", re.MULTILINE
+)
+
+
+def _nextpnr_roots(text: str, achieved: Fraction, log: Path) -> dict[str, Root]:
+    found = {m["domain"]: m for m in _N_ROOT.finditer(text)}
+    if found and not achieved:
+        raise TimingError(
+            f"nextpnr: clocks made from a stopped project clock: {sorted(found)}", log
+        )
+    classes = classify_roots(text, {d: m["net"] for d, m in found.items()}, log)
+    return {
+        d: Root(m["net"], classes[d], int(m["fall"]) > 0, bool(m["half"])) for d, m in found.items()
+    }
+
+
+# `project_clocks.vivado_constraints`'s line for each clock it writes, as Vivado prints it:
+# `$tt_root(<n>)` substituted, so the root pin of the facts (the compare build's
+# `build._VIVADO_PROJECT_CLOCK`).
+_V_ROOT_CLOCK = re.compile(
+    r"^tt-harness project clock: (?P<name>\S+) on (?P<root>\S+) "
+    r"kind (?P<kind>register|derived|unclassified)$",
+    re.MULTILINE,
+)
+
+
+def _vivado_roots(text: str, achieved: Fraction, log: Path) -> dict[str, Root]:
+    found = list(_V_ROOT_CLOCK.finditer(text))
+    if found and not achieved:
+        raise TimingError(
+            f"Vivado: clocks made from a stopped project clock: {[m['name'] for m in found]}",
+            log,
+        )
+    sources = {m["name"]: m["root"] for m in found}
+    classes = classify_roots(text, sources, log)
+    for m in found:
+        if m["kind"] != classes[m["name"]].kind:
+            raise TimingError(
+                f"Vivado: {m['name']} was written as {m['kind']}, but its facts make it "
+                f"{classes[m['name']].kind}",
+                log,
+            )
+    return {name: Root(sources[name], classes[name]) for name in sources}
+
+
+def _nextpnr_project_falling(text: str, log: Path) -> bool:
+    """Whether the project clock has falling-edge users (the pre-pack script's line), for a
+    pair in the project family."""
+    lines = _N_PROJECT_USERS.findall(text)
+    if len(lines) != 1:
+        raise TimingError(
+            f"nextpnr: expected one project clock users line, found {len(lines)}", log
+        )
+    return int(lines[0]) > 0
+
+
 def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingDomain]:
     """Timing per clock and per crossing pair from a nextpnr-xilinx log (the post-route
     report) and the pre-pack script's `tt-harness clock:` lines.
@@ -483,6 +668,9 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
     was constrained at another frequency than the setting's.
     """
     want = expected_mhz(achieved)
+    roots = _nextpnr_roots(text, achieved, log)
+    for domain, root in roots.items():
+        want[domain] = want[PROJECT] * (2 if root.half_cycle else 1)
     nets: dict[str, str] = {}
     for m in _N_CLOCK.finditer(text):
         domain, mhz = m["domain"], float(m["mhz"])
@@ -529,9 +717,10 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
             constraint_mhz=target,
             achieved_mhz=got,
             met=m["verdict"] == "PASS" and got >= target,
-            kind="project" if domain == PROJECT else "sys",
+            kind="project" if in_project_family(domain) else "sys",
             setup_slack_ns=1000.0 / target - 1000.0 / got,
             requirement_ns=1000.0 / target,
+            **(roots[domain].fields() if domain in roots else {}),
         )
         if previous is None or (d.setup_slack_ns or 0) < (previous.setup_slack_ns or 0):
             timing[domain] = d  # the project clock has two nets: its BUFG and its BUFGCE
@@ -564,14 +753,23 @@ def parse_nextpnr(text: str, achieved: Fraction, log: Path) -> dict[str, TimingD
     for key, delay in sorted(worst.items()):
         a, b = key.split("->")
         # A synchronous pair (`sys` made from `osc`) within one period of the faster clock;
+        # a pair in the project family as the compare build budgets it (`family_budget_ns`);
         # a crossing within the budget.
         synchronous = {a, b} == SYNCHRONOUS
-        limit = 1000.0 / max(want[a], want[b]) if synchronous else _budget(achieved, log)
+        family = in_project_family(a) and in_project_family(b)
+        if synchronous:
+            limit = 1000.0 / max(want[a], want[b])
+        elif family:
+            limit = family_budget_ns(
+                achieved, [roots.get(a), roots.get(b)], _nextpnr_project_falling(text, log)
+            )
+        else:
+            limit = _budget(achieved, log)
         timing[key] = TimingDomain(
             constraint_mhz=1000.0 / limit,
             achieved_mhz=None,
             met=delay <= limit,
-            kind="sys" if synchronous else "cross",
+            kind="sys" if synchronous else "project" if family else "cross",
             setup_slack_ns=limit - delay,
             requirement_ns=limit,
         )
@@ -894,6 +1092,13 @@ def _project_files(job: _Job) -> tuple[list[Path], list[Path]]:
     return verilate.project_files(job.sources)
 
 
+def nextpnr_env(jobs: int) -> dict[str, str]:
+    """The environment nextpnr-xilinx runs in: at most `jobs` threads. 0.8.2 has no thread
+    option; its parallel parts are OpenMP, which starts one thread per logical CPU (88 on the
+    build host) unless `OMP_NUM_THREADS` says otherwise."""
+    return {**os.environ, "OMP_NUM_THREADS": str(jobs)}
+
+
 def _openxc7(job: _Job) -> FlowResult:
     out = job.out_dir
     files, include_dirs = _project_files(job)
@@ -972,7 +1177,7 @@ def _openxc7(job: _Job) -> FlowResult:
             "--fasm",
             str(fasm),
         ]
-        rc = verilate.run(cmd, job.log, out, STEP_TIMEOUT_S)
+        rc = verilate.run(cmd, job.log, out, STEP_TIMEOUT_S, env=nextpnr_env(job.jobs))
         text = _log_since(job.log, start)
         if rc == 0:
             break
@@ -1042,7 +1247,14 @@ def nextpnr_resources(text: str) -> dict[str, int]:
 def _vivado_script(job: _Job, files: list[Path], dirs: list[Path]) -> Path:
     out = job.out_dir
     constraints = out / "constraints.tcl"
-    constraints.write_text(vivado_constraints(budget_ns(job.achieved) if job.achieved else None))
+    running = bool(job.achieved)
+    constraints.write_text(
+        vivado_constraints(
+            budget_ns(job.achieved) if running else None,
+            float(Fraction(10**9) / Fraction(job.achieved)) if running else None,
+            out,
+        )
+    )
 
     def braced(paths: Iterable[Path]) -> str:
         return " ".join("{" + str(p) + "}" for p in paths)
@@ -1179,6 +1391,176 @@ def record_path(out_dir: Path) -> Path:
     return Path(out_dir) / f"{arty_demo.TOP}.build.json"
 
 
+# Identity and reuse ---------------------------------------------------------------------------
+
+# The harness files a demo bitstream is made from: every file of the `tt_harness` package but
+# those under `RUN_SIDE`, the host side of a run (console, read-back, board host), which no
+# generated file comes from. A fix there must not cost a rebuild of every demo bitstream.
+RUN_SIDE = ("host",)
+# The gateware and firmware libraries the SoC is generated from, besides `GATEWARE_PACKAGES`:
+# the VexRiscv Verilog and the firmware's C libraries (`pythondata-*`).
+PYTHONDATA_PREFIX = "pythondata-"
+
+
+def tree_sha256(root: Path, skip: tuple[str, ...] = ()) -> str:
+    """SHA-256 over the files git tracks under `root` (the top-level directories in `skip`
+    left out), as `tt_harness.build.flow_sha256` hashes the package: for each, in the order
+    of its path relative to `root`, the path, a NUL, its length in decimal, a NUL and its
+    bytes as they are on disk. `IdentityError` when `root` is not in a git checkout, or holds
+    a file git neither tracks nor ignores (a source the identity would leave out)."""
+
+    def listed(*args: str) -> list[str]:
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z", *args],
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except OSError as e:
+            raise IdentityError(f"cannot list the files of {root}: {e}") from e
+        if done.returncode != 0:
+            said = " ".join(done.stderr.decode(errors="replace").split())[-300:]
+            raise IdentityError(f"{root} is not in a git checkout: {said}")
+        names = [n for n in done.stdout.decode().split("\0") if n]
+        return [n for n in names if n.split("/")[0] not in skip]
+
+    stray = listed("--others", "--exclude-standard")
+    if stray:
+        raise IdentityError(
+            f"{root} holds files git neither tracks nor ignores, which the build identity "
+            f"would leave out: {', '.join(sorted(stray)[:10])}"
+        )
+    digest = hashlib.sha256()
+    for rel in sorted(listed()):
+        data = (Path(root) / rel).read_bytes()
+        digest.update(f"{rel}\0{len(data)}\0".encode() + data)
+    return digest.hexdigest()
+
+
+class IdentityError(RuntimeError):
+    """The build identity cannot be computed as defined."""
+
+
+def chipdb_sha256(toolchain: str, part: str) -> str | None:
+    """The SHA-256 of the chip database nextpnr-xilinx reads for `part` (openXC7), None for
+    Vivado; `FileNotFoundError` when it is missing."""
+    if toolchain != "openxc7":
+        return None
+    chipdb = CHIPDB / f"{part}.bin"
+    if not chipdb.is_file():
+        raise FileNotFoundError(f"no nextpnr-xilinx chip database {chipdb}")
+    return _sha256(chipdb)
+
+
+def riscv_gcc_version() -> str:
+    """The first line of `--version` of the RISC-V GCC the firmware is built with."""
+    gcc = firmware.RISCV_GCC / f"{firmware.GCC_TRIPLE}-gcc"
+    done = subprocess.run(
+        [str(gcc), "--version"], capture_output=True, text=True, timeout=60, check=False
+    )
+    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    if done.returncode != 0 or not lines:
+        said = " ".join((done.stdout + done.stderr).split())[-300:]
+        raise RuntimeError(f"{gcc} --version: exit {done.returncode}: {said}")
+    return lines[0]
+
+
+def python_packages() -> dict[str, str]:
+    """`tt_harness.build.python_packages` and every installed `pythondata-*` package."""
+    found = {
+        d.metadata["Name"]: d.version
+        for d in metadata.distributions()
+        if d.metadata["Name"].lower().startswith(PYTHONDATA_PREFIX)
+    }
+    return {**compare_build.python_packages(), **dict(sorted(found.items()))}
+
+
+def build_identity(
+    project: Project,
+    sources: Sources,
+    demo_text: bytes,
+    board: str,
+    toolchain: str,
+    atspeed_clocks: int,
+    *,
+    jobs: int,
+) -> dict:
+    """Everything that decides a demo bitstream: the project (id, repo, commit, patch and the
+    SHA-256 of every source file), `demo.json`, the board, toolchain and part, N of the boot
+    at-speed check, the tools' thread count (`jobs`: nextpnr's OMP_NUM_THREADS, Vivado's
+    maxThreads), openXC7's chip database (`chipdb_sha256`), the harness (`tree_sha256` of `tt_harness` without `RUN_SIDE`, and of
+    `firmware/`), the tools' versions (the flow's and the RISC-V GCC's) and the gateware
+    packages'. `build` records it and reuses a build only when it is equal."""
+    patch = project.patch
+    return {
+        "project": project.id,
+        "repo": project.repo,
+        "commit": project.commit,
+        "patch_sha256": None if patch is None else _sha256(Path(patch)),
+        "inputs": compare_build.source_hashes(sources),
+        "demo_json_sha256": hashlib.sha256(demo_text).hexdigest(),
+        "board": board,
+        "toolchain": toolchain,
+        "part": BOARDS[board].PARTS[toolchain],
+        "atspeed_clocks": atspeed_clocks,
+        "jobs": jobs,
+        "chipdb_sha256": chipdb_sha256(toolchain, BOARDS[board].PARTS[toolchain]),
+        "tt_harness_version": __version__,
+        "flow_sha256": tree_sha256(compare_build.FLOW_ROOT, RUN_SIDE),
+        "firmware_sources_sha256": tree_sha256(firmware.FIRMWARE_DIR),
+        "tool_versions": {
+            **compare_build.tool_versions(toolchain),
+            "riscv-gcc": riscv_gcc_version(),
+        },
+        "python_packages": python_packages(),
+    }
+
+
+def reusable(out_dir: Path, identity: dict) -> DemoBuildResult | None:
+    """The build in `out_dir` as its record describes it, if it was made with exactly
+    `identity` and its bitstream is the one recorded; else None (a missing, unreadable or
+    different record, or a changed bitstream: the caller builds)."""
+    out_dir = Path(out_dir).resolve()
+    bitstream = out_dir / f"{arty_demo.TOP}.bit"
+    path = record_path(out_dir)
+    if not (bitstream.is_file() and path.is_file()):
+        return None
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or any(record.get(k) != v for k, v in identity.items()):
+        return None
+    if record.get("bitstream_sha256") != _sha256(bitstream):
+        return None
+    try:
+        num, den = record["achieved_clock_hz"]
+        return DemoBuildResult(
+            bitstream=bitstream,
+            board=record["board"],
+            toolchain=record["toolchain"],
+            part=record["part"],
+            project=record["project"],
+            clock_hz=record["clock_hz"],
+            achieved_clock_hz=Fraction(num, den),
+            timing={k: TimingDomain(**d) for k, d in record["timing"].items()},
+            feedback_source=record["feedback_source"],
+            input_drivers=tuple(tuple(i) for i in record["input_drivers"]),
+            crossings=record["crossings"],
+            resources=record["resources"],
+            log=out_dir / LOG_NAME,
+            prescreen_flagged=record["prescreen_flagged"],
+            atspeed_clocks=record["atspeed_clocks"],
+            limitations=tuple(record["limitations"]),
+            language=record["language"],
+            source_rewrites=tuple(tuple(r) for r in record["source_rewrites"]),
+            reused=True,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None  # a record of another layout: build again
+
+
 def build(
     project_id: str,
     demo_json: Path,
@@ -1198,6 +1580,9 @@ def build(
     Raises `DemoError` for an invalid `demo.json`, `ProjectClockError` for a project clock that
     cannot be made within 0.1%, `TimingError`, `CrossingError`, `InputDriverError` or
     `BuildError` when a gate fails or a tool does. No bitstream is left on failure.
+
+    A build in `out_dir` with the same identity (`build_identity`) is returned as recorded,
+    `reused`, without building (`reusable`); `demo.json` is validated first all the same.
     """
     if board not in BOARDS:
         raise ValueError(f"unknown board {board!r}; known: {', '.join(BOARDS)}")
@@ -1207,13 +1592,6 @@ def build(
         raise ValueError(f"jobs must be 1..{MAX_JOBS}, not {jobs}")
     board_mod = BOARDS[board]
     out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for pattern in _STALE_GLOBS:
-        for stale in out_dir.glob(pattern):
-            stale.unlink()
-    shutil.rmtree(out_dir / "src-nettype-wire", ignore_errors=True)
-    log = out_dir / LOG_NAME
-    log.write_text(f"tt-harness build-demo {project_id} {demo_json} {board} {toolchain}\n")
     text = Path(demo_json).read_bytes()
     if sources is None:
         sources = pool.load_sources(project_id)
@@ -1221,6 +1599,16 @@ def build(
     if project.id != project_id:
         raise ValueError(f"sources are for {project.id}, not {project_id}")
     entry = core.demo_entry(text, project.shuttle)  # DemoError: before anything is built
+    identity = build_identity(project, sources, text, board, toolchain, atspeed_clocks, jobs=jobs)
+    if (found := reusable(out_dir, identity)) is not None:
+        return found
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for pattern in _STALE_GLOBS:
+        for stale in out_dir.glob(pattern):
+            stale.unlink()
+    shutil.rmtree(out_dir / "src-nettype-wire", ignore_errors=True)
+    log = out_dir / LOG_NAME
+    log.write_text(f"tt-harness build-demo {project_id} {demo_json} {board} {toolchain}\n")
     try:
         screen = prescreen.check(sources, out_dir / "prescreen")
     except prescreen.PrescreenError as e:
@@ -1275,6 +1663,8 @@ def build(
             LIMIT_NO_DSP,
             LIMIT_ASYNC_REG,
         ]
+        if any(d.root_kind is not None for d in timing.values()):
+            limitations.append(LIMIT_DERIVED_CLOCK)
     with log.open("a") as f:
         for name, d in sorted(timing.items()):
             f.write(f"tt-harness timing: {name}: {d}\n")
@@ -1302,12 +1692,7 @@ def build(
         source_rewrites=tuple(job.rewrites),
     )
     record = {
-        "project": project.id,
-        "commit": project.commit,
-        "demo_json_sha256": hashlib.sha256(text).hexdigest(),
-        "board": board,
-        "toolchain": toolchain,
-        "part": job.part,
+        **identity,
         "clock_hz": entry.clock_hz,
         "achieved_clock_hz": [achieved.numerator, achieved.denominator],
         "mmcm": (
@@ -1322,11 +1707,10 @@ def build(
         "resources": resources,
         "limitations": limitations,
         "source_rewrites": [list(r) for r in job.rewrites],
+        "language": language,
         "prescreen_flagged": screen.flagged,
-        "atspeed_clocks": atspeed_clocks,
         "firmware_sha256": _sha256(gen.firmware_image),
         "bitstream_sha256": _sha256(bitstream),
-        "tt_harness_version": __version__,
     }
     if found.mmcm_readback is not None:
         record["mmcm_readback"] = found.mmcm_readback

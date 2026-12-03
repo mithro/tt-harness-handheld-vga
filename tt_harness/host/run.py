@@ -26,12 +26,21 @@ anything is run.
 
 Host keys are checked as the user's OpenSSH configuration says; a known-hosts file given to
 `SshRunner` makes the check stricter (only keys in that file), never looser.
+
+Nothing the login prints is kept: not the banner (on PS1 it holds the shared password; ssh's
+`LogLevel=ERROR` keeps it out of ssh's own output), and not a message of the day or a shell
+start-up file's output. `SshRunner` has every remote command print a start marker of its own
+(a random nonce, new for each command) on stdout and stderr before it runs, and an end marker
+with its exit status after; only what lies between them is returned, read, logged or put in
+an error. Before a start marker (the command never ran) only ssh's own `ssh: ...` lines are
+kept.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import gzip
 import hashlib
 import json
@@ -45,7 +54,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,6 +71,12 @@ IDLE_TIMEOUT_S = 5.0  # a started frame that goes quiet this long has lost bytes
 COMMAND_TIMEOUT_S = 60.0
 LOAD_TIMEOUT_S = 180.0
 LISTEN_TIMEOUT_S = 30.0
+CLOSE_WAIT_S = 10.0  # each wait for an ssh child to end: after its input closes, SIGTERM, SIGKILL
+JOIN_S = 10.0  # each wait for a reader thread of an ended ssh child
+SAID_JOIN_S = 5.0  # for an ended command's stderr, for its message
+RECEIVER_EXIT_S = 30.0  # `record`: for the receiver to exit after its frame (not a demo load)
+RECEIVE_SLACK_S = 30.0  # `record`: beyond its own time limit, for the receiver's report
+CONNECT_TIMEOUT_S = 15  # ssh ConnectTimeout: inside each command's own time limit
 
 SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
@@ -178,8 +193,50 @@ def _marked(output: bytes, kind: str) -> dict | None:
 # OpenSSH ------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Markers:
+    """The marker lines one remote command prints around its own output."""
+
+    start: bytes
+    end: bytes  # followed by a space and the exit status on stdout
+
+    @classmethod
+    def new(cls) -> Markers:
+        nonce = secrets.token_hex(8)
+        return cls(f"TTHR-start-{nonce}".encode(), f"TTHR-end-{nonce}".encode())
+
+    def wrap(self, remote: str) -> str:
+        """`remote` (a quoted command line) for the remote shell, between the markers. The
+        end marker follows a newline of its own, which `between` removes again."""
+        start, end = self.start.decode(), self.end.decode()
+        return (
+            f"printf '%s\\n' {start}; printf '%s\\n' {start} >&2; {remote}; tthr_status=$?; "
+            f"printf '\\n%s %s\\n' {end} \"$tthr_status\"; printf '\\n%s\\n' {end} >&2; "
+            'exit "$tthr_status"'
+        )
+
+    def between(self, data: bytes) -> tuple[bytes, int | None]:
+        """What the command itself printed, and the exit status of the end marker (None when
+        it is missing). Before the start marker only ssh's own `ssh:` lines are kept."""
+        lead = self.start + b"\n"
+        at = data.find(lead)
+        if at < 0:
+            return local_ssh_lines(data), None
+        body = data[at + len(lead) :]
+        m = re.search(rb"\n" + re.escape(self.end) + rb"(?: (\d+))?\n", body)
+        if m is None:
+            return body, None
+        return body[: m.start()], int(m.group(1)) if m.group(1) else None
+
+
+def local_ssh_lines(data: bytes) -> bytes:
+    """Only ssh's own diagnostics (`ssh: connect to host ...`): never a remote line."""
+    return b"".join(ln for ln in data.splitlines(keepends=True) if ln.startswith(b"ssh: "))
+
+
 class _SshStream:
-    def __init__(self, cmd: list[str]) -> None:
+    def __init__(self, cmd: list[str], markers: Markers) -> None:
+        self._markers = markers
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
         )
@@ -189,8 +246,19 @@ class _SshStream:
         self._pump_thread.start()
 
     def _pump(self) -> None:
+        # stdout and stderr together: both carry the start marker; nothing before the first
+        # is kept but ssh's own lines, and the end markers are not the command's.
+        started = False
         for raw in self._proc.stdout:
-            self._lines.put(_text(raw).rstrip("\r\n"))
+            line = raw.rstrip(b"\r\n")
+            # What the login printed need not end with a newline: the marker ends the line.
+            if line.endswith(self._markers.start):
+                started = True
+                continue
+            if line.startswith(self._markers.end) or (not started and not line):
+                continue
+            if started or line.startswith(b"ssh: "):
+                self._lines.put(_text(line))
         self._lines.put(None)
 
     def expect(self, kind: str, timeout: float) -> dict:
@@ -228,21 +296,42 @@ class _SshStream:
         if self._proc.poll() is None:
             self._proc.terminate()
             try:
-                self._proc.wait(10)
+                self._proc.wait(CLOSE_WAIT_S)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
+                _kill(self._proc)
         # The reader ends at end of file; closing the pipe under it would not be safe.
-        self._pump_thread.join(10)
+        self._pump_thread.join(JOIN_S)
         if not self._pump_thread.is_alive():
             self._proc.stdout.close()
+
+
+class LoginSkip:
+    """A remote command's raw output stream with everything up to its start marker (what
+    the login printed) dropped: `feed` gives back the bytes after the marker, and nothing
+    until it has been seen, however the stream is split."""
+
+    def __init__(self, markers: Markers) -> None:
+        self._lead = markers.start + b"\n"
+        self._head: bytes | None = b""  # None once the marker has passed
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self._head is None:
+            return chunk
+        self._head += chunk
+        at = self._head.find(self._lead)
+        if at < 0:
+            self._head = self._head[-len(self._lead) :]  # a marker split across chunks
+            return b""
+        rest, self._head = self._head[at + len(self._lead) :], None
+        return rest
 
 
 class _SshDuplex:
     """`Duplex` over OpenSSH: stdin and stdout are pipes of raw bytes; stderr is kept apart
     (an OpenSSH warning must not land among the bytes) and reported when the output ends."""
 
-    def __init__(self, cmd: list[str]) -> None:
+    def __init__(self, cmd: list[str], markers: Markers) -> None:
+        self._markers = markers
         self._proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
@@ -258,13 +347,15 @@ class _SshDuplex:
 
     def _pump(self) -> None:
         fd = self._proc.stdout.fileno()
+        skip = LoginSkip(self._markers)
         while chunk := os.read(fd, 65536):
-            self._chunks.put(chunk)
+            if passed := skip.feed(chunk):
+                self._chunks.put(passed)
         self._chunks.put(None)
 
     def _drain(self) -> None:
-        for raw in self._proc.stderr:
-            self._stderr.append(raw)
+        raw = b"".join(self._proc.stderr)
+        self._stderr.append(self._markers.between(raw)[0])
 
     def write(self, data: bytes) -> None:
         try:
@@ -286,6 +377,8 @@ class _SshDuplex:
         return chunk
 
     def _said(self) -> str:
+        # The output has ended, so the command is ending: its stderr is about to close.
+        self._threads[1].join(SAID_JOIN_S)
         return " ".join(_text(b"".join(self._stderr)).split())[-300:]
 
     def close(self) -> None:
@@ -295,23 +388,42 @@ class _SshDuplex:
             except BrokenPipeError:
                 pass
         try:
-            self._proc.wait(10)
+            self._proc.wait(CLOSE_WAIT_S)
         except subprocess.TimeoutExpired:
             self._proc.terminate()
             try:
-                self._proc.wait(10)
+                self._proc.wait(CLOSE_WAIT_S)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
+                _kill(self._proc)
         for t in self._threads:
-            t.join(10)
+            t.join(JOIN_S)
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """SIGKILL a local ssh child that ignored SIGTERM, and wait for it at most
+    `CLOSE_WAIT_S`: one that still has not ended is left, with a warning, not waited on."""
+    proc.kill()
+    try:
+        proc.wait(CLOSE_WAIT_S)
+    except subprocess.TimeoutExpired:
+        print(
+            f"tt-harness: warning: ssh child {proc.pid} did not end after SIGKILL", file=sys.stderr
+        )
+
+
+# The longest `_SshDuplex.close` can take: its three waits (after its input closes, after
+# SIGTERM, after SIGKILL) and the joins of its two reader threads.
+DUPLEX_CLOSE_WORST_S = 3 * CLOSE_WAIT_S + 2 * JOIN_S
 
 
 class SshRunner:
     """Runs each command with `ssh`, non-interactively."""
 
     def __init__(
-        self, board: Board, known_hosts: Path | None = None, connect_timeout_s: int = 15
+        self,
+        board: Board,
+        known_hosts: Path | None = None,
+        connect_timeout_s: int = CONNECT_TIMEOUT_S,
     ) -> None:
         check_board(board)
         self.board = board
@@ -324,6 +436,10 @@ class SshRunner:
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=4",
+            # The login banner (on PS1 it holds the shared password) is shown at log level
+            # INFO and above: ERROR keeps it out of every captured output, log and message.
+            "-o",
+            "LogLevel=ERROR",
         ]
         if known_hosts is not None:
             known_hosts = Path(known_hosts).resolve()
@@ -339,8 +455,9 @@ class SshRunner:
                 "StrictHostKeyChecking=yes",
             ]
 
-    def command(self, argv: Sequence[str]) -> list[str]:
-        """The local command line: ssh options, the destination, one quoted remote command.
+    def command(self, argv: Sequence[str], markers: Markers) -> list[str]:
+        """The local command line: ssh options, the destination, one quoted remote command
+        between `markers`.
 
         OpenSSH passes the remote command to the user's shell as one string; quoting every
         word makes that shell see exactly `argv`.
@@ -353,13 +470,14 @@ class SshRunner:
             str(self.board.port),
             "--",
             f"{self.board.user}@{self.board.host}",
-            remote,
+            markers.wrap(remote),
         ]
 
     def run(self, argv: Sequence[str], *, input: bytes | None = None, timeout: float) -> Result:
+        markers = Markers.new()
         try:
             done = subprocess.run(
-                self.command(argv),
+                self.command(argv, markers),
                 input=input,
                 stdin=subprocess.DEVNULL if input is None else None,
                 capture_output=True,
@@ -368,13 +486,19 @@ class SshRunner:
             )
         except subprocess.TimeoutExpired as e:
             raise RunError(f"{argv[0]} on the board host did not end within {timeout:.0f} s") from e
-        return Result(done.returncode, done.stdout, done.stderr)
+        stdout, status = markers.between(done.stdout)
+        stderr, _ = markers.between(done.stderr)
+        # The end marker's status is the command's; without it the command did not finish
+        # (or never ran), and ssh's own status says why.
+        return Result(done.returncode if status is None else status, stdout, stderr)
 
     def start(self, argv: Sequence[str]) -> _SshStream:
-        return _SshStream(self.command(argv))
+        markers = Markers.new()
+        return _SshStream(self.command(argv, markers), markers)
 
     def duplex(self, argv: Sequence[str]) -> _SshDuplex:
-        return _SshDuplex(self.command(argv))
+        markers = Markers.new()
+        return _SshDuplex(self.command(argv, markers), markers)
 
 
 # who is using the board ---------------------------------------------------------------
@@ -397,8 +521,7 @@ def judge(probe: dict) -> Activity:
         reasons.append(f"the UART {probe['uart']} does not exist on the board host")
     for process in probe["processes"]:
         reasons.append(
-            f"process {process['pid']} ({process['user']}) {' and '.join(process['why'])}: "
-            f"{process['args']}"
+            f"process {process['pid']} ({process['program']}) {' and '.join(process['why'])}"
         )
     for terminal in probe["terminals"]:
         idle = now - max(float(terminal["read"]), float(terminal["written"]))
@@ -434,23 +557,76 @@ def board_activity(board: Board, runner: Runner | None = None) -> Activity:
     """
     check_board(board)
     runner = runner or SshRunner(board)
-    argv = _checked(["python3", "-", "probe", board.uart])
     try:
-        result = runner.run(argv, input=REMOTE_SCRIPT.read_bytes(), timeout=COMMAND_TIMEOUT_S)
+        return judge(probe_host(board, runner))
     except RunError as e:
         return Activity(True, (f"the activity check failed: {e}",))
-    if result.returncode != 0:
-        said = " ".join((_text(result.stderr) + _text(result.stdout)).split())[-300:]
-        return Activity(
-            True, (f"the activity check failed with status {result.returncode}: {said}",)
-        )
-    probe = _marked(result.stdout, "probe")
-    try:
-        if probe is None:
-            raise KeyError("no probe line")
-        return judge(probe)
     except (KeyError, TypeError, ValueError) as e:
         return Activity(True, (f"the activity check gave no usable answer ({e!r})",))
+
+
+def probe_host(board: Board, runner: Runner) -> dict:
+    """The board host's `board_host.probe` document; `RunError` when it cannot be had."""
+    argv = _checked(["python3", "-", "probe", board.uart])
+    result = runner.run(argv, input=REMOTE_SCRIPT.read_bytes(), timeout=COMMAND_TIMEOUT_S)
+    if result.returncode != 0:
+        said = " ".join((_text(result.stderr) + _text(result.stdout)).split())[-300:]
+        raise RunError(f"the probe failed with status {result.returncode}: {said}")
+    probe = _marked(result.stdout, "probe")
+    if probe is None:
+        raise RunError("the probe printed no probe line")
+    try:
+        probe["processes"] = [_process(p) for p in probe["processes"]]
+    except (KeyError, TypeError, AttributeError) as e:
+        raise RunError(f"the probe's process list is unusable ({type(e).__name__})") from e
+    return probe
+
+
+def _process(found: dict) -> dict:
+    """A process the probe found, with only its pid, its program's basename and why it
+    counts: its command line's arguments and its user can carry secrets, and go nowhere."""
+    words = str(found["args"]).split()
+    program = os.path.basename(words[0]) if words else ""
+    program = "".join(c for c in program if c.isprintable() and not c.isspace())[:64]
+    return {"pid": int(found["pid"]), "program": program or "?", "why": list(found["why"])}
+
+
+RELAY_EXIT_S = 20.0  # for our console relay to exit and free the UART after a session
+RELAY_POLL_S = 1.0
+# The longest `wait_relay_gone` can take: its deadline, a last pause, and the commands of a
+# poll that starts just before the deadline (`kill -0`, the probe, and SIGTERM).
+RELAY_WAIT_WORST_S = RELAY_EXIT_S + RELAY_POLL_S + 3 * COMMAND_TIMEOUT_S
+
+
+def wait_relay_gone(board: Board, runner: Runner, pid: int) -> None:
+    """After a session: wait until our console relay (`pid`, from its `listening` line) has
+    exited and no process holds the UART, so that the next activity check can never see our
+    own relay as "busy". Half way through `RELAY_EXIT_S` a relay still running is sent
+    SIGTERM; one still running at the end is `RunError`. A UART still held at the end by a
+    process that is not ours is left for the activity check, which then says who holds it."""
+    deadline = time.monotonic() + RELAY_EXIT_S
+    asked = False
+    while True:
+        alive = runner.run(["kill", "-0", str(pid)], timeout=COMMAND_TIMEOUT_S).returncode == 0
+        holders = [] if alive else _uart_holders(probe_host(board, runner))
+        if not alive and not holders:
+            return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            if alive:
+                raise RunError(f"our console relay (pid {pid}) on the board host did not exit")
+            return  # not ours: the activity check reports them
+        if alive and not asked and left < RELAY_EXIT_S / 2:
+            runner.run(["kill", str(pid)], timeout=COMMAND_TIMEOUT_S)
+            asked = True
+        time.sleep(RELAY_POLL_S)
+
+
+def _uart_holders(probe: dict) -> list[int]:
+    try:
+        return [p["pid"] for p in probe["processes"] if any(" open" in w for w in p["why"])]
+    except (KeyError, TypeError) as e:
+        raise RunError(f"the probe's process list is unusable ({type(e).__name__})") from e
 
 
 # one recording ------------------------------------------------------------------------
@@ -597,8 +773,8 @@ def record(
         )
         meta["load_s"] = round(time.monotonic() - load_started, 2)
         meta["loader_output"] = " ".join(_text(loaded.stdout).split())[-400:]
-        meta["receiver"] = stream.expect("received", timeout_s + 30)
-        meta["receiver_status"] = stream.wait(30)
+        meta["receiver"] = stream.expect("received", timeout_s + RECEIVE_SLACK_S)
+        meta["receiver_status"] = stream.wait(RECEIVER_EXIT_S)
         meta["receive_s"] = round(time.monotonic() - load_started, 2)
         data = parse_sent(_must(runner, ["python3", script, "send", remote_out], "fetching").stdout)
         if meta["receiver"].get("sha256") != hashlib.sha256(data).hexdigest():
@@ -641,6 +817,8 @@ class _Listening:
             buf += chunk
         end = buf.find(b"\n", at)
         self.listening = json.loads(bytes(buf[at + len(_LISTENING) : end]))
+        if type(self.listening.get("pid")) is not int:
+            raise RunError(f"the console relay's listening line has no pid: {self.listening!r}")
         self.rest = bytes(buf[end + 1 :])
 
     def write(self, data: bytes) -> None:
@@ -650,20 +828,34 @@ class _Listening:
         return self.duplex.read(timeout_s)
 
 
-def run_demo(
-    build: demo_build.DemoBuildResult,
-    board: Board,
-    reference: verdict.Reference,
-    *,
-    out_dir: Path,
-    runner: Runner | None = None,
-) -> demo_console.DemoRunResult:
-    """Load `build` on `board` and run `run_checks` over its console.
+# The longest `demo_session` can take besides its body: opening (the activity check's probe,
+# the directory, the two uploads and their check, the relay's listening line, the load) and
+# closing (an ended relay's message, the relay's close, the removal, the wait for the relay
+# to exit; also what follows a stopped session). `scripts/demo_pool_run.py` adds
+# `demo_console`'s figure for the body.
+SESSION_CLOSE_WORST_S = SAID_JOIN_S + DUPLEX_CLOSE_WORST_S + COMMAND_TIMEOUT_S + RELAY_WAIT_WORST_S
+SESSION_WORST_S = (
+    COMMAND_TIMEOUT_S
+    + COMMAND_TIMEOUT_S
+    + 3 * COMMAND_TIMEOUT_S
+    + LISTEN_TIMEOUT_S
+    + LOAD_TIMEOUT_S
+    + SESSION_CLOSE_WORST_S
+)
+
+
+@contextlib.contextmanager
+def demo_session(
+    build: demo_build.DemoBuildResult, board: Board, runner: Runner | None = None
+) -> Iterator[demo_console.Console]:
+    """Load `build` on `board` and give its console, from the first byte after configuration.
 
     The board host's activity check first (`BoardBusy`, nothing uploaded); then a private
     directory with `board_host.py` and the bitstream; the console relay (`board_host.py
     console`) is started and listening before the bitstream is loaded, so the boot report is
-    not missed; the directory is removed whatever happens (which also stops the relay).
+    not missed; on leaving, the directory is removed whatever happened (which also stops the
+    relay), and `wait_relay_gone` waits until the relay has exited and the UART is free, so
+    that the next session's activity check never sees this one's relay.
     """
     check_board(board)
     bits = Path(build.bitstream).read_bytes()
@@ -677,6 +869,7 @@ def run_demo(
     script = f"{remote}/{REMOTE_SCRIPT.name}"
     remote_bits = f"{remote}/{build.bitstream.name}"
     duplex = None
+    transport = None
     failed = True
     _must(runner, ["mkdir", "-m", "700", remote], f"creating {remote}")
     try:
@@ -698,16 +891,29 @@ def run_demo(
             "loading the bitstream",
             timeout=LOAD_TIMEOUT_S,
         )
-        console = demo_console.Console(transport, transport.rest, time_scale=1.0)
-        result = demo_console.run_checks(console, build, reference, out_dir)
+        yield demo_console.Console(transport, transport.rest, time_scale=1.0)
         failed = False
     finally:
         if duplex is not None:
             duplex.close()
         try:
             _must(runner, ["rm", "-rf", "--", remote], f"removing {remote} from the board host")
+            if transport is not None:
+                wait_relay_gone(board, runner, transport.listening["pid"])
         except RunError as e:
             if not failed:
                 raise
             print(f"tt-harness: warning: {e}", file=sys.stderr)
-    return result
+
+
+def run_demo(
+    build: demo_build.DemoBuildResult,
+    board: Board,
+    reference: verdict.Reference,
+    *,
+    out_dir: Path,
+    runner: Runner | None = None,
+) -> demo_console.DemoRunResult:
+    """Load `build` on `board` (`demo_session`) and run `run_checks` over its console."""
+    with demo_session(build, board, runner) as console:
+        return demo_console.run_checks(console, build, reference, out_dir)

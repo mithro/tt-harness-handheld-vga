@@ -365,7 +365,7 @@ def _root_fields(root: pc.Classified) -> dict:
 def _nextpnr_clocks(text: str, log: Path) -> dict[str, _NextpnrClock]:
     """Net name -> clock, from the pre-pack script's `tt-harness clock` lines."""
     try:
-        roots = pc.classify(pc.parse_roots(text))
+        roots = pc.classify(pc.parse_roots(text), "pclk")
     except ValueError as e:
         raise TimingError(str(e), log) from e
     nets = {}
@@ -581,7 +581,7 @@ def parse_vivado(text: str, plan: ClockPlan, log: Path) -> dict[str, TimingDomai
         raise TimingError(f"unconstrained: Vivado check_timing reports {detail}", log)
 
     try:
-        classes = pc.classify(pc.parse_roots(text))
+        classes = pc.classify(pc.parse_roots(text), "pclk")
     except ValueError as e:
         raise TimingError(str(e), log) from e
     names = {"sys": "sys", "pclk": "pclk"}
@@ -931,71 +931,12 @@ for domain in ("sys", "pclk"):
     if len(found.get(domain, [])) != 1:
         raise RuntimeError(f"tt-harness: expected one {{domain}} clock, found {{found.get(domain)}}")
 
-# What drives each project clock, for tt_harness.project_clocks: walk back from the net
-# through cells that are not clocked to the clocked cells (and inputs) its value comes from.
-ASYNC = {{"FDCE": "CLR", "FDPE": "PRE", "FDCE_1": "CLR", "FDPE_1": "PRE", "LDCE": "CLR", "LDPE": "PRE"}}
-SYS_NET = found["sys"][0]
-PCLK_NET = found["pclk"][0]
-
-
-def clock_ref(net_name):
-    if net_name == PCLK_NET:
-        return "pclk"
-    if net_name == SYS_NET:
-        return "sys"
-    return "root:" + net_name
-
-
-def has_async(cell):
-    wanted = ASYNC.get(cell.type)
-    for port, info in cell.ports:
-        if port != wanted:
-            continue
-        drv = info.net.driver.cell if info.net is not None and info.net.driver is not None else None
-        return drv is None or drv.type not in CONSTANTS
-    return False
-
-
-def contributors(net):
-    out = []
-    seen_nets = set()
-    seen_cells = set()
-    todo = [net]
-    while todo:
-        n = todo.pop()
-        if n.name in seen_nets:
-            continue
-        seen_nets.add(n.name)
-        if n.name != net.name and n.name in (PCLK_NET, SYS_NET):
-            # A clock used as data: both of its edges pass through.
-            out.append(f"clock {{clock_ref(n.name)}} rising through-logic no-async")
-            continue
-        drv = n.driver.cell if n.driver is not None else None
-        if drv is None or drv.type == "IBUF" or drv.type.startswith("$nextpnr_"):
-            out.append("port none rising direct no-async")
-            continue
-        if drv.type in CONSTANTS or drv.name in seen_cells:
-            continue
-        seen_cells.add(drv.name)
-        if len(seen_cells) > 20000:
-            out.append("unknown none rising direct no-async")  # too large to tell
-            break
-        if drv.name in clock_of:
-            edge = "falling" if falling(drv, clock_port_of[drv.name]) else "rising"
-            asynchronous = "async" if has_async(drv) else "no-async"
-            out.append(f"{{drv.type}} {{clock_ref(clock_of[drv.name])}} {{edge}} direct {{asynchronous}}")
-            continue
-        for port, info in drv.ports:
-            if info.net is not None and not own_output(drv, port, info):
-                todo.append(info.net)
-    return out
-
-
-for net in project_nets:
-    print(f"tt-harness clock root: {{net.name}}")
-    for line in contributors(net):
-        print(f"tt-harness clock contributor: {{net.name}} {{line}}")
-"""
+{roots}""".replace(
+    "{roots}",
+    pc.nextpnr_roots("pclk", 'found["pclk"][0]', "sys", 'found["sys"][0]')
+    .replace("{", "{{")
+    .replace("}", "}}"),
+)
 
 
 @dataclass(frozen=True)
@@ -1215,84 +1156,7 @@ puts "tt-harness: pclk register $drivers ([get_property REF_NAME $drivers])"
 create_generated_clock -name pclk -divide_by {divide} \\
     -source [get_pins -of_objects $drivers -filter {{REF_PIN_NAME == C}}] [get_pins {bufg}/O]
 
-# Clocks made by the project's logic. Every clock pin of a sequential cell that no clock
-# reaches yet is followed to the root of its net, the pin that drives it. (Vivado carries
-# pclk through combinational gates itself, so a root is made by sequential cells.)
-set tt_roots {{}}
-foreach pin [get_pins -quiet -filter {{IS_CLOCK}} \\
-        -of_objects [get_cells -quiet -hier -filter {{IS_SEQUENTIAL}}]] {{
-    if {{[llength [get_clocks -quiet -of_objects $pin]]}} {{ continue }}
-    # A clock pin tied to a constant (an unregistered DSP48E1's CLK, say) is not clocked: its
-    # driver is a GND or VCC cell, not a clock made by the project.
-    set type [get_property -quiet TYPE [get_nets -quiet -of_objects $pin]]
-    if {{$type eq "GROUND" || $type eq "POWER"}} {{
-        puts "tt-harness tied-off clock pin: $pin"
-        continue
-    }}
-    set drv [get_pins -quiet -leaf -filter {{DIRECTION == OUT}} -of_objects [get_nets -of_objects $pin]]
-    if {{[llength $drv] != 1}} {{ error "tt-harness: clock pin $pin has driver(s) '$drv'" }}
-    if {{[lsearch -exact $tt_roots $drv] < 0}} {{ lappend tt_roots $drv }}
-}}
-
-# What drives each root, for tt_harness.project_clocks: every sequential cell in its fan-in
-# cone, with the clock on its clock pin (pclk, sys, another root or none), the edge it is
-# clocked on, whether that clock arrives straight from its source, and whether the cell has
-# an asynchronous set or clear that is not tied off; and every top-level input in the cone.
-set tt_facts [open {{{roots_file}}} w]
-proc tt_fact {{line}} {{
-    global tt_facts
-    puts $tt_facts $line
-    puts $line
-}}
-set tt_pclk_pin [get_pins {bufg}/O]
-set tt_n 0
-foreach root $tt_roots {{
-    set tt_root($tt_n) $root
-    incr tt_n
-    tt_fact "tt-harness clock root: $root"
-    foreach cell [filter [all_fanin -quiet -flat -only_cells $root] {{IS_SEQUENTIAL}}] {{
-        set ref [get_property REF_NAME $cell]
-        set async no-async
-        foreach p [get_pins -quiet -of_objects $cell \\
-                -filter {{REF_PIN_NAME == CLR || REF_PIN_NAME == PRE}}] {{
-            set type [get_property -quiet TYPE [get_nets -quiet -of_objects $p]]
-            if {{$type ne "GROUND" && $type ne "POWER"}} {{ set async async }}
-        }}
-        set edge rising
-        foreach prop {{IS_C_INVERTED IS_G_INVERTED IS_CLK_INVERTED}} {{
-            # The value reads 1'b1 or 1'b0.
-            if {{[string match "*1" [get_property -quiet $prop $cell]]}} {{ set edge falling }}
-        }}
-        set cpins [get_pins -quiet -of_objects $cell -filter {{IS_CLOCK}}]
-        if {{[llength $cpins] == 0}} {{
-            tt_fact "tt-harness clock contributor: $root $ref none $edge direct $async"
-        }}
-        foreach cpin $cpins {{
-            set drv [get_pins -quiet -leaf -filter {{DIRECTION == OUT}} \\
-                -of_objects [get_nets -quiet -of_objects $cpin]]
-            set clocks [get_clocks -quiet -of_objects $cpin]
-            set path direct
-            if {{[lsearch -exact $clocks pclk] >= 0}} {{
-                set clock pclk
-                if {{[llength $drv] != 1 || $drv ne $tt_pclk_pin}} {{ set path through-logic }}
-            }} elseif {{[lsearch -exact $clocks sys] >= 0}} {{
-                set clock sys
-            }} elseif {{[llength $drv] == 1}} {{
-                set clock root:$drv
-            }} else {{
-                set clock none
-            }}
-            tt_fact "tt-harness clock contributor: $root $ref $clock $edge $path $async"
-        }}
-    }}
-    foreach start [all_fanin -quiet -flat -startpoints_only $root] {{
-        if {{[get_property CLASS $start] eq "port"}} {{
-            tt_fact "tt-harness clock contributor: $root port none rising direct no-async"
-        }}
-    }}
-}}
-close $tt_facts
-
+{roots}
 # tt_harness.project_clocks classifies the roots and writes the clock on each one, and the
 # requirements between project clocks and pclk that their waveforms do not give.
 exec /usr/bin/env -i {{{python}}} -I {{{script}}} {{{roots_file}}} {{{constraints}}} {bufg}/O {pclk_period:.3f}
@@ -1329,6 +1193,7 @@ def vivado_clocks_tcl(plan: ClockPlan, board, out: Path) -> str:
         divide=2 * (plan.settle + 1),
         settle=plan.settle,
         settle_minus_1=plan.settle - 1,
+        roots=pc.vivado_roots_tcl(out / "clock-roots.txt", "pclk", f"{board.BUFG_NAME}/O", "sys"),
         roots_file=out / "clock-roots.txt",
         constraints=out / "project-clocks.tcl",
         python=sys.executable,
@@ -1736,9 +1601,12 @@ def flow_sha256() -> str:
 
 
 def _version_lines(cmd: list[str], what: str) -> list[str]:
-    """The lines a version command prints; RuntimeError if it fails or prints nothing."""
+    """The lines a version command prints on its standard output, or on its standard error
+    when it prints nothing on the output (nextpnr-xilinx 0.8.2 prints `--version` there);
+    RuntimeError if it fails or prints nothing."""
     done = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    text = done.stdout if done.stdout.strip() else done.stderr
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if done.returncode != 0 or not lines:
         said = " ".join((done.stdout + done.stderr).split())[-300:]
         raise RuntimeError(f"{what} version: exit {done.returncode}: {said}")

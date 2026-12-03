@@ -1,0 +1,16 @@
+tt-harness clock root: project/adiv_reg/Q
+tt-harness clock contributor: project/adiv_reg/Q FDCE pclk rising direct async
+tt-harness clock root: project/sysdiv_reg/Q
+tt-harness clock contributor: project/sysdiv_reg/Q FDRE sys rising direct no-async
+tt-harness clock root: project/g_i_1/O
+tt-harness clock contributor: project/g_i_1/O clock pclk rising through-logic no-async
+tt-harness clock contributor: project/g_i_1/O FDRE pclk rising direct no-async
+tt-harness clock root: project/in_i_1/O
+tt-harness clock contributor: project/in_i_1/O port none rising direct no-async
+tt-harness clock root: project/rip_reg/Q
+tt-harness clock contributor: project/rip_reg/Q FDRE_1 root:project/adiv_reg/Q falling direct no-async
+tt-harness clock root: project/lp_a_reg/Q
+tt-harness clock contributor: project/lp_a_reg/Q FDRE root:project/lp_b_reg/Q rising direct no-async
+tt-harness clock root: project/lp_b_reg/Q
+tt-harness clock contributor: project/lp_b_reg/Q FDRE root:project/lp_a_reg/Q rising direct no-async
+tt-harness clock root: project/empty_reg/Q
