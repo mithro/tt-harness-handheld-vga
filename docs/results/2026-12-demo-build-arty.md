@@ -1,0 +1,179 @@
+# Demo builds of the first pool on the Arty, 2026-12-03
+
+The demo bitstream of each of the eight designs of the first test pool
+([`tt_harness/pool.py`](../../tt_harness/pool.py)) was loaded on an Arty A7-35T and checked
+over its console by [`scripts/demo_pool_run.py`](../../scripts/demo_pool_run.py) `run`.
+There were 20 loads: every design built with
+[Vivado](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/vivado.html) and with
+[openXC7](https://github.com/openXC7), and the two designs with asynchronous resets loaded
+twice on each.
+
+- **At-speed check:** `exact` on all 20 loads.
+- **Mode:** `640x480@60` on all 20.
+- **Read-back:** 3 of 20 were `exact` against the shared reference. The other 17 were read
+  after the 14 frames that reference spans, and every one is `exact` against a 12 s
+  simulation (`longmatch`): 0 of 76,800 pixels differ.
+- **Gamepad check:** both builds of the gamepad design saw the scripted `a` step and the
+  console's `start` press change the picture, each inside its window.
+- **First attempt:** it stopped at load 1 on a host parsing bug, the UART's configuration
+  noise before the boot line. The bug was fixed in
+  [`a19491e`](https://github.com/mithro/tt-harness-handheld-vga/commit/a19491e) and the run
+  was repeated.
+
+## Board
+
+- Digilent Arty A7-35T, fpgas.online board `ps1:pi3`
+  ([`docs/arty-boards.md`](../arty-boards.md)), host `ps1.fpgas.online`, port 10322.
+- UART: `/dev/serial/by-id/usb-Digilent_Digilent_USB_Device_210319A43AD3-if01-port0`.
+- The board was claimed through the fpgas.online broker's CLI,
+  [`fpgas-online-mcp`](https://pypi.org/project/fpgas-online-mcp/) `fpgas-online`.
+  - Right before each run, `fpgas-online status ps1:pi3` read `idle` with no signals.
+  - The run's claim (`c-wfGDT0KKEbFu`) was for 92 min, until 04:22 UTC. The 20 loads took
+    02:50 to 03:03 UTC.
+  - It was released at the end; `fpgas-online claims` then showed no live claims.
+- Earlier the same day, the status showed another SSH connection, then an upload in progress,
+  for an hour. No claim was made until both were gone.
+
+## Command
+
+```
+uv run python scripts/demo_pool_run.py run --board-id ps1:pi3 --known-hosts <file>
+```
+
+- The runner is [`scripts/demo_pool_run.py`](../../scripts/demo_pool_run.py) at
+  [`a19491e`](https://github.com/mithro/tt-harness-handheld-vga/commit/a19491e).
+- All 16 bitstreams were reused from their builds. Every build record has the same
+  `flow_sha256`: `d1e945ee31db2eaa0e869480ec6451c781f9f21200f9afade27ea952f81ead65`.
+- Each load goes through
+  [`tt_harness/host/run.py`](../../tt_harness/host/run.py) `demo_session`:
+  1. the activity check;
+  2. upload;
+  3. the console relay;
+  4. [openFPGALoader](https://github.com/trabucayre/openFPGALoader);
+  5. [`tt_harness/host/demo_console.py`](../../tt_harness/host/demo_console.py)
+     `run_checks`.
+- The non-exact read-backs were then matched by `demo_pool_run.py longmatch`. It runs a
+  [Verilator](https://www.veripool.org/verilator/) simulation of 12 s of each design's time,
+  302,100,000 clocks, whose first 6,000,000 clocks must equal the shared reference.
+
+## Results
+
+At-speed: 6,000,000 project clocks; the board's CRC is compared with the reference's. The
+read-back is a 320x240 framebuffer, compared with the reference's frames decimated 2x2.
+
+| # | Design | Toolchain | Load | Started (UTC) | Run time | Bitstream sha256 | At-speed | Mode | Read-back | Differing pixels | Frame | Longmatch | Longmatch frame | Longmatch differing pixels |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `tt07/tt_um_tinytapeout_dvd_screensaver` | Vivado | 1 | 02:50:04 | 38.4 s | `59175f9faec2…` | exact | 640x480@60 | mismatch | 3,322 | 12 | exact | 72 | 0 |
+| 2 | `tt07/tt_um_tinytapeout_dvd_screensaver` | openXC7 | 1 | 02:50:43 | 38.2 s | `340740cef457…` | exact | 640x480@60 | mismatch | 3,322 | 12 | exact | 72 | 0 |
+| 3 | `tt08/tt_um_tinytapeout_logo_screensaver` | Vivado | 1 | 02:51:21 | 38.2 s | `00636828abbe…` | exact | 640x480@60 | mismatch | 3,490 | 11 | exact | 74 | 0 |
+| 4 | `tt08/tt_um_tinytapeout_logo_screensaver` | openXC7 | 1 | 02:51:59 | 38.3 s | `d92a76aa2c65…` | exact | 640x480@60 | mismatch | 3,444 | 12 | exact | 71 | 0 |
+| 5 | `ttihp26a/tt_um_urish_rings` | Vivado | 1 | 02:52:38 | 38.5 s | `d9cf6123592c…` | exact | 640x480@60 | mismatch | 76,800 | 0 | exact | 72 | 0 |
+| 6 | `ttihp26a/tt_um_urish_rings` | Vivado | 2 | 02:53:16 | 38.3 s | `d9cf6123592c…` | exact | 640x480@60 | mismatch | 76,800 | 0 | exact | 72 | 0 |
+| 7 | `ttihp26a/tt_um_urish_rings` | openXC7 | 1 | 02:53:54 | 38.3 s | `ed322f87857d…` | exact | 640x480@60 | mismatch | 76,800 | 0 | exact | 69 | 0 |
+| 8 | `ttihp26a/tt_um_urish_rings` | openXC7 | 2 | 02:54:33 | 38.6 s | `ed322f87857d…` | exact | 640x480@60 | mismatch | 76,800 | 0 | exact | 69 | 0 |
+| 9 | `ttihp0p3/tt_um_algofoogle_fun_vga_clock` | Vivado | 1 | 02:55:11 | 38.3 s | `959d81f3ba09…` | exact | 640x480@60 | mismatch | 376 | 7 | exact | 71 | 0 |
+| 10 | `ttihp0p3/tt_um_algofoogle_fun_vga_clock` | openXC7 | 1 | 02:55:49 | 38.2 s | `7cfef06f1e82…` | exact | 640x480@60 | mismatch | 376 | 8 | exact | 72 | 0 |
+| 11 | `ttihp25a/tt_um_algofoogle_vga` | Vivado | 1 | 02:56:28 | 38.2 s | `f0d11965ce37…` | exact | 640x480@60 | mismatch | 373 | 4 | exact | 71 | 0 |
+| 12 | `ttihp25a/tt_um_algofoogle_vga` | openXC7 | 1 | 02:57:06 | 38.1 s | `1ab1a1b15169…` | exact | 640x480@60 | mismatch | 373 | 4 | exact | 71 | 0 |
+| 13 | `ttsky26a/tt_um_algofoogle_dottee` | Vivado | 1 | 02:57:44 | 38.4 s | `e6f4ff192cf3…` | exact | 640x480@60 | nondeterministic | 34,059 | 9 | exact | 70 | 0 |
+| 14 | `ttsky26a/tt_um_algofoogle_dottee` | Vivado | 2 | 02:58:22 | 38.4 s | `e6f4ff192cf3…` | exact | 640x480@60 | nondeterministic | 34,059 | 9 | exact | 70 | 0 |
+| 15 | `ttsky26a/tt_um_algofoogle_dottee` | openXC7 | 1 | 02:59:01 | 38.3 s | `faf334332ee5…` | exact | 640x480@60 | nondeterministic | 34,059 | 9 | exact | 70 | 0 |
+| 16 | `ttsky26a/tt_um_algofoogle_dottee` | openXC7 | 2 | 02:59:39 | 38.4 s | `faf334332ee5…` | exact | 640x480@60 | exact | 0 | 8 | not run | not run | not run |
+| 17 | `ttsky25a/tt_um_gamepad_pmod_demo` | Vivado | 1 | 03:00:17 | 60.6 s | `e4cabad4791c…` | exact | 640x480@60 | exact | 0 | 0 | not run | not run | not run |
+| 18 | `ttsky25a/tt_um_gamepad_pmod_demo` | openXC7 | 1 | 03:01:18 | 60.6 s | `7834f20684de…` | exact | 640x480@60 | exact | 0 | 0 | not run | not run | not run |
+| 19 | `ttihp25a/tt_um_2048_vga_game` | Vivado | 1 | 03:02:19 | 38.0 s | `2bd69057e91c…` | exact | 640x480@60 | mismatch | 226 | 0 | exact | 60 | 0 |
+| 20 | `ttihp25a/tt_um_2048_vga_game` | openXC7 | 1 | 03:02:57 | 38.1 s | `89c6dbeaac18…` | exact | 640x480@60 | mismatch | 226 | 0 | exact | 60 | 0 |
+
+- "Frame" is the best-matching frame of the shared reference's 13. "Longmatch frame" is the
+  best-matching frame of the 12 s simulation's 713 to 718.
+- `nondeterministic` is the read-back's name for a mismatch on a design the pre-screen
+  flagged ([`tt_harness/host/readback.py`](../../tt_harness/host/readback.py)). Dottee is
+  flagged.
+- Every design's picture moves, so a read-back taken past the shared reference's last frame
+  cannot match it. The longmatch frames, 60 to 74, are 1.00 s to 1.24 s into the
+  simulation at 59.9 Hz. Load 16 matched frame 8 of the reference.
+- The boot reports `sys_hz=50000000 clock_hz=25175000`. The clock achieved is
+  3,600,000,000/143 Hz (25,174,825 Hz), with `locked=1`.
+- All four loads of each async-reset design give one at-speed CRC: `0x5bec0e5f` for rings
+  and `0x17000d98` for dottee.
+
+### The gamepad check
+
+Design `ttsky25a/tt_um_gamepad_pmod_demo`. Its
+[`demo.json`](../../tests/data/demo/pool/ttsky25a-tt_um_gamepad_pmod_demo.json) holds `a`
+from 15 s to 45 s after the release of reset. The console then presses `start` for
+20,000 ms. Times are the firmware's `t_ms`.
+
+| Toolchain | Release | First read by | Step window | Step read by | Step pixels changed | Step box x | Step box y | Press read by | Press held until | Press pixels changed | Press box x | Press box y |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Vivado | 242 | 8,756 | 15,242 to 45,242 | 23,485 | 1,204 | 16 to 309 | 46 to 161 | 30,903 | 43,744 | 224 | 164 to 293 | 120 to 135 |
+| openXC7 | 242 | 8,757 | 15,242 to 45,242 | 23,496 | 1,204 | 16 to 309 | 46 to 161 | 30,923 | 43,756 | 224 | 164 to 293 | 120 to 135 |
+
+## Finding: configuration noise before the boot line
+
+The first attempt, at 02:44 UTC, stopped at load 1 (dvd_screensaver, Vivado) with
+`ConsoleError: no answer: no boot report within 30 s`. The claim was released and no other
+load ran.
+
+- **The board worked.** Its console shows the whole boot, all by `t_ms=241`:
+  - `boot project=…`;
+  - `demo ok`;
+  - `atspeed … status=ok`;
+  - `clock … locked=1`;
+  - `mode … status=ok name=640x480@60`.
+- **The cause.** While the FPGA was being configured, the UART received 91 bytes of noise
+  with no newline after them. So the boot line arrived as `<noise>boot project=…`, and
+  `wait_boot` matched only at the start of a line.
+- **The fix,** [`a19491e`](https://github.com/mithro/tt-harness-handheld-vga/commit/a19491e).
+  - `wait_boot` finds `boot project=` wherever it starts in a line.
+  - [`tests/test_demo_console.py`](../../tests/test_demo_console.py)
+    `test_the_boot_line_is_found_after_configuration_noise` feeds the 91 bytes seen, and the
+    same bytes split by a newline. Both cases fail against the old behaviour.
+- **The rerun.** 20 of 20 loads found their boot line. The firmware and bitstreams did not
+  change.
+
+Every place the host waits for a line the board sends on its own, and whether noise can come
+before it:
+
+- **The boot line** (`wait_boot`): the first line after configuration. Noise can come before
+  it, as seen; this is the case now fixed.
+- **`demo ok` or `demo error`, the boot `atspeed` line, the `state … rst_n=1 source=enable`
+  release** (`wait_boot`, `_boot_check`): no noise. They come after the boot line in the
+  same stream, each after a newline, and nothing configures the FPGA in between.
+- **The runner's release line, found again by the gamepad check**
+  ([`scripts/demo_pool_run.py`](../../scripts/demo_pool_run.py) `_RELEASE`): no noise. It
+  is the same `state` line, matched at a line start in the bytes received, after the boot
+  line.
+- **Resets that demo.json steps cause** ([`docs/demo-runner.md`](../demo-runner.md), "Steps"):
+  no noise. They pulse the project's `rst_n` inside the FPGA; the SoC and its UART keep
+  running and the FPGA is not configured again. The host also waits for no line after
+  them.
+- **The gamepad check's step and press**: no noise. These are console commands and the
+  project's gamepad word, with no reset of the SoC. Every line read is the answer to a
+  command sent after the boot.
+- **The relay's `listening` line**
+  ([`tt_harness/host/run.py`](../../tt_harness/host/run.py) `_Listening`): no noise. It
+  comes from the board host before the load, not from the UART.
+
+## Limitations
+
+- **openXC7 derived clocks.** Every openXC7 build record with a derived project clock
+  records `demo_build.LIMIT_DERIVED_CLOCK`
+  ([`docs/cdc-constraints.md`](../cdc-constraints.md), line 45): "openXC7: derived clock on
+  general routing: root insertion delay and skew not included in the family-path budget;
+  hold not checked".
+  - In this pool only `ttsky26a/tt_um_algofoogle_dottee` openXC7 has a derived clock, its
+    root `project_clk0`.
+  - Its loads 15 and 16 gave at-speed `exact`, and read-backs `exact` (longmatch for
+    load 15).
+  - Vivado times the root's generated clock with its insertion delay and is not affected.
+- **A signal that lands in the run's last steps.** The runner
+  ([`scripts/demo_pool_run.py`](../../scripts/demo_pool_run.py)) releases the claim on
+  SIGTERM, SIGHUP and Ctrl-C. From the first signal on, later ones are only recorded.
+  - A residual window is parked: a *first* signal that arrives in `_claimed_run`'s
+    `finally`, before `_hold_signals` completes, can skip the release.
+  - The claim then expires by itself, within its length: 92 min for the full pool.
+  - After SIGTERM, a supervisor's grace period must exceed 616 s: up to 316 s of session
+    cleanup and up to 300 s for the release.
+- **Coverage.** One board, one run of each load. The read-back checks one framebuffer
+  (320x240, every second pixel and line) per load, plus two more on the gamepad design.
