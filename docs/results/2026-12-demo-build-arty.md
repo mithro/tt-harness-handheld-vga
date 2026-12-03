@@ -10,9 +10,10 @@ twice on each.
 
 - **At-speed check:** `exact` on all 20 loads.
 - **Mode:** `640x480@60` on all 20.
-- **Read-back:** 3 of 20 were `exact` against the shared reference. The other 17 were read
-  after the 14 frames that reference spans, and every one is `exact` against a 12 s
-  simulation (`longmatch`): 0 of 76,800 pixels differ.
+- **Read-back:** 3 of 20 were `exact` against the shared reference: the gamepad design's two
+  loads, and dottee's load 16, whose read-back is all black. The other 17 were read after the
+  13 whole frames that reference spans (6,000,000 clocks, about 14 frame times), and every
+  one is `exact` against a 12 s simulation (`longmatch`): 0 of 76,800 pixels differ.
 - **Gamepad check:** both builds of the gamepad design saw the scripted `a` step and the
   console's `start` press change the picture, each inside its window.
 - **First attempt:** it stopped at load 1 on a host parsing bug, the UART's configuration
@@ -81,20 +82,39 @@ read-back is a 320x240 framebuffer, compared with the reference's frames decimat
 | 13 | `ttsky26a/tt_um_algofoogle_dottee` | Vivado | 1 | 02:57:44 | 38.4 s | `e6f4ff192cf3…` | exact | 640x480@60 | nondeterministic | 34,059 | 9 | exact | 70 | 0 |
 | 14 | `ttsky26a/tt_um_algofoogle_dottee` | Vivado | 2 | 02:58:22 | 38.4 s | `e6f4ff192cf3…` | exact | 640x480@60 | nondeterministic | 34,059 | 9 | exact | 70 | 0 |
 | 15 | `ttsky26a/tt_um_algofoogle_dottee` | openXC7 | 1 | 02:59:01 | 38.3 s | `faf334332ee5…` | exact | 640x480@60 | nondeterministic | 34,059 | 9 | exact | 70 | 0 |
-| 16 | `ttsky26a/tt_um_algofoogle_dottee` | openXC7 | 2 | 02:59:39 | 38.4 s | `faf334332ee5…` | exact | 640x480@60 | exact | 0 | 8 | not run | not run | not run |
+| 16 | `ttsky26a/tt_um_algofoogle_dottee` | openXC7 | 2 | 02:59:39 | 38.4 s | `faf334332ee5…` | exact | 640x480@60 | exact | 0 | 8 | exact | 8 | 0 |
 | 17 | `ttsky25a/tt_um_gamepad_pmod_demo` | Vivado | 1 | 03:00:17 | 60.6 s | `e4cabad4791c…` | exact | 640x480@60 | exact | 0 | 0 | not run | not run | not run |
 | 18 | `ttsky25a/tt_um_gamepad_pmod_demo` | openXC7 | 1 | 03:01:18 | 60.6 s | `7834f20684de…` | exact | 640x480@60 | exact | 0 | 0 | not run | not run | not run |
 | 19 | `ttihp25a/tt_um_2048_vga_game` | Vivado | 1 | 03:02:19 | 38.0 s | `2bd69057e91c…` | exact | 640x480@60 | mismatch | 226 | 0 | exact | 60 | 0 |
 | 20 | `ttihp25a/tt_um_2048_vga_game` | openXC7 | 1 | 03:02:57 | 38.1 s | `89c6dbeaac18…` | exact | 640x480@60 | mismatch | 226 | 0 | exact | 60 | 0 |
 
-- "Frame" is the best-matching frame of the shared reference's 13. "Longmatch frame" is the
-  best-matching frame of the 12 s simulation's 713 to 718.
+- "Frame" is the best-matching frame of the shared reference's 13 whole frames (6,000,000
+  clocks, about 14 frame times). "Longmatch frame" is the best-matching frame of the 12 s
+  simulation's 713 to 718. Both are the first frame with 0 differing pixels, if there is one
+  ([`tt_harness/host/readback.py`](../../tt_harness/host/readback.py)
+  `framebuffer_match`).
 - `nondeterministic` is the read-back's name for a mismatch on a design the pre-screen
   flagged ([`tt_harness/host/readback.py`](../../tt_harness/host/readback.py)). Dottee is
-  flagged.
-- Every design's picture moves, so a read-back taken past the shared reference's last frame
-  cannot match it. The longmatch frames, 60 to 74, are 1.00 s to 1.24 s into the
-  simulation at 59.9 Hz. Load 16 matched frame 8 of the reference.
+  flagged for its derived clock. The label comes from the flag alone: longmatch matched
+  loads 13 to 15 exactly.
+- The longmatch frames of loads 1 to 15 and 19 to 20, 60 to 74, are 1.00 s to 1.24 s into
+  the simulation at 59.9 Hz. These designs' pictures move, so those read-backs could not
+  match the shared reference.
+- The gamepad design's picture does not change without input, so its read-back matched the
+  shared reference's frame 0.
+- **Dottee load 16 is weak evidence.**
+  - Its read-back is all black: 0 of 76,800 pixels lit. Loads 13 to 15 have 42,612 lit.
+  - It matched frame 8 of the shared reference, its first all-black frame. Longmatch, run
+    afterwards (simulation only), also matched frame 8.
+  - Dottee's 12 s simulation has 112 all-black frames of 718. They come in runs of every
+    second frame: 8 to 20, 40 to 52, 72 to 84, 104 to 116, and so on. Frames 72 and 74, the
+    nearest to loads 13 to 15's frame 70, are black.
+  - So an all-black read-back is a frame the simulation has, near where the other loads
+    were read. A black picture matches every black frame, though, so this load does not
+    show which frame was read.
+  - Evidence: `tmp/dottee-frames.log` from `tmp/dottee_frames.py`, not committed. It
+    counts lit pixels per decimated frame and calls `long_match` directly, because
+    `demo_pool_run.py longmatch` skips loads already `exact`.
 - Every boot reports `sys_hz=50000000`, and every `clock` line `locked=1`. The project clock
   is per design:
 
@@ -181,8 +201,9 @@ before it:
   hold not checked".
   - In this pool only `ttsky26a/tt_um_algofoogle_dottee` openXC7 has a derived clock, its
     root `project_clk0`.
-  - Its loads 15 and 16 gave at-speed `exact`, and read-backs `exact` (longmatch for
-    load 15).
+  - Its loads 15 and 16 gave at-speed `exact`. Load 15's read-back is `exact` by
+    longmatch.
+  - Load 16's read-back is all black, so it is not counted here (see Results).
   - Vivado times the root's generated clock with its insertion delay and is not affected.
 - **A signal that lands in the run's last steps.** The runner
   ([`scripts/demo_pool_run.py`](../../scripts/demo_pool_run.py)) releases the claim on
