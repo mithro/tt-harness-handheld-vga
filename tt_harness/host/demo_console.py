@@ -63,6 +63,7 @@ COMMAND_TIMEOUT_S = 10.0
 FB_FRAME_WAIT_S = 1.0  # the firmware waits for two frame ends before it sends
 MODE_WAIT_S = 5.0  # for the firmware's first steady measurement after the release
 MODE_POLL_S = 0.1
+_BOOT_LINE = "boot project="  # the start of the firmware's first line
 SEGMENTS = core.SEGMENTS
 LOG_NAME = "console.log"
 PNG_NAME = "framebuffer.png"
@@ -319,8 +320,11 @@ class Console:
         must come within `check_s` of `demo ok`."""
         deadline = self.deadline(timeout_s)
         what = f"no boot report within {timeout_s:.0f} s"
-        while not (line := self._line(deadline, what)).startswith("boot "):
+        # The UART carries noise while the FPGA is configured, with no newline after it: the
+        # boot line is found where it starts, not only at the start of a line.
+        while (at := (line := self._line(deadline, what)).rfind(_BOOT_LINE)) < 0:
             pass
+        line = line[at:]
         keys = ("project", "sys_hz", "clock_hz", "fb_width", "fb_height", "demo_json_bytes")
         f = _fields(line, keys)
         head = [f["project"]] + [_int(f[k], line) for k in keys[1:]]

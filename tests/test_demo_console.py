@@ -747,6 +747,27 @@ def test_the_boot_line_is_read_within_the_check_s_time_limit(tmp_path: Path) -> 
     assert boot.check == demo_console.BootCheck(158900, n, "ok", 1, None)
 
 
+# The 91 bytes the UART carried before the boot line on ps1:pi3, 2026-12-03 (the FPGA being
+# configured), with no newline after them.
+CONFIG_NOISE = bytes.fromhex(
+    "e77b6b5b6c78804204a318eca204a28c6231e423678c6631e42310878b1b1b97b9e703996c179c40098423"
+    "10e7636b1bde9c40c164a38c631974a318e39a0422388b1303d9def42d038b99c17098e31bc88c2d0b689c"
+    "40f9f39bc1"
+)
+
+
+@pytest.mark.parametrize(
+    "noise", [CONFIG_NOISE, CONFIG_NOISE[:40] + b"\n" + CONFIG_NOISE[40:]], ids=["one", "two"]
+)
+def test_the_boot_line_is_found_after_configuration_noise(tmp_path: Path, noise) -> None:
+    assert len(CONFIG_NOISE) == 91 and b"\n" not in CONFIG_NOISE
+    fw = FakeFirmware()
+    fw.out[:0] = noise  # in one line with the boot line, or with a line of its own before
+    result = checks(tmp_path, fw)
+    assert result.boot.project == ID and result.boot.check.status == "ok"
+    assert result.atspeed.kind == "exact"
+
+
 def test_a_boot_line_that_never_comes_is_a_console_error() -> None:
     fw = FakeFirmware(boot=BOOT_HEAD)  # `demo ok` and then nothing
     with pytest.raises(ConsoleError, match="no boot at-speed report"):
