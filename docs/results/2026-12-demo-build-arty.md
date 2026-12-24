@@ -235,8 +235,10 @@ Established, on this board, for the eight designs of the first pool:
 - Both toolchains' demo bitstreams configure, boot the SoC and run `demo.json`.
 - The project clock locks at the build's frequency, and the mode is `640x480@60`.
 - The project's `uo_out` over the at-speed span equals the simulation's, by CRC.
-- The read-back equals a lit frame of the simulation in 19 of the 20 loads. Load 16's
-  black picture matches a black frame (see Results).
+- The read-back equals a frame of the simulation, 0 of 76,800 pixels differing, in all 20
+  loads: loads 16 to 18 against the shared reference, the other 17 against the 12 s
+  simulation (`longmatch`). Load 16's picture is all black and matches a black frame, which
+  says little (see Results). How many pixels were lit was recorded only for loads 13 to 16.
 - The gamepad path: a `demo.json` step and a console press both reach the project.
 - Async-reset designs give the same at-speed CRC on every load.
 
