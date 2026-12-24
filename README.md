@@ -3,16 +3,22 @@
 An FPGA harness for running [Tiny Tapeout](https://tinytapeout.com/) demo designs on
 handheld-console-shaped FPGA boards.
 
-**Status: plan 1 (the spikes) is done.** The compare build runs a Tiny Tapeout VGA design on
-a Digilent Arty A7-35T, records its `uo_out` every clock and checks it byte for byte
-against a reference simulation; all eight designs of the first test pool are `exact` on
-hardware with both toolchains. The results:
+**Status: plans 1 and 2 are done.** Plan 1 (the spikes): the compare build runs a Tiny
+Tapeout VGA design on a Digilent Arty A7-35T, records its `uo_out` every clock and checks it
+byte for byte against a reference simulation; all eight designs of the first test pool are
+`exact` on hardware with both toolchains. Plan 2: the demo build runs one design at its real
+clock under a RISC-V management SoC that plays the design's `demo.json`, with gamepad
+emulation, VGA capture into a framebuffer, a virtual 7-segment display and the audio filter;
+on the Arty, with both toolchains, all eight designs pass the at-speed check and their
+framebuffer read-backs each equal a frame of the simulation. The results:
 
 - [Spike A: the compare build over the whole test pool](docs/results/2026-11-spike-a-compare-build.md)
 - [Spike B: the project clock under both toolchains](docs/results/2026-11-spike-b-project-clock.md)
 - [Spike C: synthesis of the Game Bub MCU link](docs/results/2026-11-spike-c-gamebub-link-synthesis.md)
+- [Plan 2: the demo builds of the first pool on the Arty](docs/results/2026-12-demo-build-arty.md)
 
-The management SoC, the screen, buttons and sound of the consoles below are later plans.
+The screen, buttons and sound of the consoles below are plan 3; the all-shuttle sweep is
+plan 4.
 
 The harness wraps an unmodified Tiny Tapeout project (`tt_um_*`, the standard
 `ui_in` / `uo_out` / `uio_*` / `clk` / `rst_n` interface) and connects it to the board the
@@ -72,6 +78,13 @@ The `tt-harness` command (`uv run tt-harness --help`) has these sub-commands:
 | `run-compare` | one | no | yes | shared reference | board run verdict JSON |
 | `run-demo` | one | yes | yes | shared reference | at-speed and framebuffer verdicts JSON |
 | `pool-sim` | first test pool | no | no | none | simulation verdict per design |
+
+`run-demo` names its board by the [fpgas.online](https://fpgas.online) broker's id
+(`--board-id ps1:pi3`; host, port and UART follow from
+[`tt_harness/host/broker.py`](tt_harness/host/broker.py)) and claims it through the broker
+before it loads anything. Its framebuffer verdicts, `outside_reference` and
+`--extend-reference` included, are in [`docs/registers.md`](docs/registers.md), "The
+framebuffer verdict".
 
 One build, with the open flow, after installing the tools:
 
@@ -133,6 +146,7 @@ The sub-commands that also take them as options:
 | [`docs/results/2026-11-spike-a-compare-build-9c-timing.md`](docs/results/2026-11-spike-a-compare-build-9c-timing.md) | Spike A after Task 9c: timing per domain |
 | [`docs/results/2026-11-spike-b-project-clock.md`](docs/results/2026-11-spike-b-project-clock.md) | Spike B: the project clock |
 | [`docs/results/2026-11-spike-c-gamebub-link-synthesis.md`](docs/results/2026-11-spike-c-gamebub-link-synthesis.md) | Spike C: the Game Bub MCU link |
+| [`docs/results/2026-12-demo-build-arty.md`](docs/results/2026-12-demo-build-arty.md) | plan 2: the demo builds of the first pool on the Arty |
 
 ## Licence
 

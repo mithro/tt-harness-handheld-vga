@@ -46,9 +46,9 @@ project -> sys:
   stays 1 iff 4 / f_project < 512 / f_sys (less about 2 system clocks of synchroniser
   latency): with `sys` 50 MHz, f_project > 4 / (512 x 20 ns) = 0.39 MHz. A running clock
   slower than that reads 0 between flips (flickers), and 0 with no clock at all; 1 MHz to
-  50 MHz read 1. A design whose `clock_hz` is below the threshold would read "not running":
-  a later task will check the demo files against it. It reads 0 within 512 system
-  clocks (about 10 us) of the clock stopping.
+  50 MHz read 1. A design whose `clock_hz` is below the threshold would read "not running";
+  nothing refuses such a `clock_hz`, but the MMCM cannot make a clock that slow anyway. It
+  reads 0 within 512 system clocks (about 10 us) of the clock stopping.
 - the `MultiBitCrossing` acknowledge toggles (inside `cdc.py`).
 
 Nothing brings `uo_out`, `uio_out` or `uio_oe` into `sys`: they are exposed raw in
