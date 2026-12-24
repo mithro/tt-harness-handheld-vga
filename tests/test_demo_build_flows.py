@@ -128,7 +128,7 @@ def test_nextpnr_runs_with_at_most_the_build_s_jobs_threads(tmp_path: Path, monk
     demo_build._openxc7(job)
     nextpnr = [env for cmd, env in runs if Path(cmd[0]).name == "nextpnr-xilinx"]
     assert nextpnr and all(env["OMP_NUM_THREADS"] == "4" for env in nextpnr)
-    assert demo_build.nextpnr_env(16)["OMP_NUM_THREADS"] == "16"
+    assert demo_build.tools.nextpnr_env(16)["OMP_NUM_THREADS"] == "16"
 
 
 @pytest.mark.parametrize("achieved", [DVD_ACHIEVED, Fraction(0)], ids=["running", "stopped"])

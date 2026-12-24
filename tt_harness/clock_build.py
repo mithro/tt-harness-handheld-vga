@@ -287,6 +287,7 @@ def openxc7_build(board: Board, out_dir: Path, top=None, prepack_extra: str = ""
             "1",
         ],
         out_dir,
+        env=tools.nextpnr_env(JOBS),
     )
     (out_dir / "nextpnr.log").write_text(text)
     db = PRJXRAY_DB / "artix7"

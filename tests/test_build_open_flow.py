@@ -61,6 +61,43 @@ def test_open_flow_synthesis_script_turns_dsp_inference_off(
     assert "synth_xilinx -flatten -abc9 -noclkbuf -nodsp -arch xc7 -top arty_compare\n" in script
 
 
+def test_nextpnr_runs_with_at_most_the_build_s_jobs_threads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """nextpnr-xilinx 0.8.2 takes one OpenMP thread per logical CPU unless told: the compare
+    build runs it with `OMP_NUM_THREADS` = the build's `jobs` (`tools.nextpnr_env`). No tool
+    runs."""
+
+    class Stop(Exception):
+        pass
+
+    job = dataclasses.replace(_job(tmp_path, "openxc7"), jobs=3)
+
+    def step(job, what, cmd, cwd, **kwargs):  # synthesis: an empty netlist
+        (tmp_path / "arty_compare.json").write_text("{}")
+
+    calls = []
+
+    def run(cmd, log, cwd, timeout, env=None, **kw):
+        calls.append((Path(cmd[0]).name, env))
+        raise Stop
+
+    chipdb = tmp_path / "chipdb"
+    chipdb.mkdir()
+    (chipdb / f"{job.part}.bin").write_bytes(b"")
+    monkeypatch.setattr(build, "_step", step)
+    monkeypatch.setattr(build, "_gate_inputs", lambda job, drivers: None)
+    monkeypatch.setattr(build.input_gate, "yosys_drivers", lambda *a: {})
+    monkeypatch.setattr(build, "CHIPDB", chipdb)
+    monkeypatch.setattr(build, "_tool", lambda name: Path(name))
+    monkeypatch.setattr(build.verilate, "run", run)
+    job.log.write_text("")
+    with pytest.raises(Stop):
+        build._openxc7_implement(job)
+    assert [name for name, _ in calls] == ["nextpnr-xilinx"]
+    assert calls[0][1]["OMP_NUM_THREADS"] == "3"
+
+
 def test_vivado_script_is_not_told_about_dsp(tmp_path: Path) -> None:
     job = _job(tmp_path, "vivado")
     text = build._vivado_script(job, list(job.sources.files), []).read_text()

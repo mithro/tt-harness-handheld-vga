@@ -1091,7 +1091,7 @@ def _openxc7_implement(job: _Job) -> str:
             "--fasm",
             str(fasm),
         ]
-        rc = verilate.run(cmd, job.log, out, STEP_TIMEOUT_S)
+        rc = verilate.run(cmd, job.log, out, STEP_TIMEOUT_S, env=tools.nextpnr_env(job.jobs))
         text = _log_since(job.log, start)
         if rc == 0:
             break

@@ -103,7 +103,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -1092,13 +1091,6 @@ def _project_files(job: _Job) -> tuple[list[Path], list[Path]]:
     return verilate.project_files(job.sources)
 
 
-def nextpnr_env(jobs: int) -> dict[str, str]:
-    """The environment nextpnr-xilinx runs in: at most `jobs` threads. 0.8.2 has no thread
-    option; its parallel parts are OpenMP, which starts one thread per logical CPU (88 on the
-    build host) unless `OMP_NUM_THREADS` says otherwise."""
-    return {**os.environ, "OMP_NUM_THREADS": str(jobs)}
-
-
 def _openxc7(job: _Job) -> FlowResult:
     out = job.out_dir
     files, include_dirs = _project_files(job)
@@ -1177,7 +1169,7 @@ def _openxc7(job: _Job) -> FlowResult:
             "--fasm",
             str(fasm),
         ]
-        rc = verilate.run(cmd, job.log, out, STEP_TIMEOUT_S, env=nextpnr_env(job.jobs))
+        rc = verilate.run(cmd, job.log, out, STEP_TIMEOUT_S, env=tools.nextpnr_env(job.jobs))
         text = _log_since(job.log, start)
         if rc == 0:
             break

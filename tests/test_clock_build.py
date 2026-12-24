@@ -152,6 +152,35 @@ def test_decode_bitstream_failure_is_a_build_error(tmp_path, monkeypatch):
     assert e.value.log == log
 
 
+def test_nextpnr_runs_with_at_most_the_build_s_jobs_threads(tmp_path, monkeypatch) -> None:
+    """nextpnr-xilinx 0.8.2 takes one OpenMP thread per logical CPU unless told: the clock
+    build runs it with `OMP_NUM_THREADS` = `JOBS` (`tools.nextpnr_env`). No tool runs."""
+
+    class Stop(Exception):
+        pass
+
+    calls = []
+
+    def run(cmd, log, cwd, timeout, env=None, **kw):
+        calls.append((Path(cmd[0]).name, env))
+        if Path(cmd[0]).name == "nextpnr-xilinx":
+            raise Stop
+        return 0
+
+    chipdb = tmp_path / "chipdb"
+    chipdb.mkdir()
+    (chipdb / f"{cb.ARTY.chipdb_part}.bin").write_bytes(b"")
+    monkeypatch.setattr(cb, "CHIPDB", chipdb)
+    monkeypatch.setattr(cb, "tool", lambda name: Path(name))
+    monkeypatch.setattr(cb.verilate, "run", run)
+    with pytest.raises(Stop):
+        cb.openxc7_build(cb.ARTY, tmp_path / "out")
+    name, env = calls[-1]
+    assert name == "nextpnr-xilinx"
+    assert env is not None and env["OMP_NUM_THREADS"] == str(cb.JOBS)
+    assert cb.JOBS <= 16
+
+
 # Open flow ---------------------------------------------------------------------------------
 
 
