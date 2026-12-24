@@ -21,19 +21,19 @@ It prints one line per build with the time remaining and the expected finish tim
         [--toolchain T ...] [ID ...]
 
 `--board-id` (the broker's name) is the only board input: its host, port and UART come from
-`BOARDS`, and the board claimed is the board loaded. `run` first finds, once, every planned
+`tt_harness.host.broker.BOARDS`, and the board claimed is the board loaded. `run` first finds, once, every planned
 build with the current identity (`demo_build.reusable`; it never builds, and a missing build
 is an error before anything else) and its reference (`prepare`). The plan is every design on
 every toolchain, twice for the two designs with asynchronous resets (`TWICE`, because a
 check needs a new configuration): 20 loads for the whole pool. It then claims the board
-through the fpgas.online broker (`BROKER`, its CLI) for the plan's estimate `CLAIM_MARGIN`
+through the fpgas.online broker (`tt_harness.host.broker.Broker`) for the plan's estimate `CLAIM_MARGIN`
 times over plus the last load's worst case (`claim_minutes`; the broker cannot extend a
 claim), and refuses to start without an idle claim. Every claim the broker names is released
 on every way out, an unusable answer, an exception or Ctrl-C included; one that cannot be
 released, or a claim whose state is unknown, is a loud WARNING and exit status 2. SIGTERM
 and SIGHUP stop the run like Ctrl-C; the process then ends by that signal. After SIGTERM, the
 release follows session cleanup, which can take up to 316 s (`run.SESSION_CLOSE_WORST_S`),
-and the release itself up to 300 s (`BROKER_TIMEOUT_S`, with further signals ignored), so a
+and the release itself up to 300 s (`broker.BROKER_TIMEOUT_S`, with further signals ignored), so a
 supervisor's grace period must exceed 616 s. A load
 whose worst case (`load_worst_s`, the sum of its time limits) the claim's time left does not
 cover is not started: "claim too short".
@@ -55,7 +55,6 @@ verdict (`load_ok`), 1 when one did not, 2 when the run stopped.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
 import json
 import math
@@ -65,7 +64,6 @@ import signal
 import struct
 import subprocess
 import sys
-import threading
 import time
 import zlib
 from dataclasses import dataclass
@@ -78,6 +76,19 @@ from tt_harness.core.stimulus import RESET_CLOCKS
 from tt_harness.demo.validate import gamepad_bits
 from tt_harness.host import demo_console, readback
 from tt_harness.host import run as hw
+from tt_harness.host.broker import (
+    BOARDS,
+    BROKER,
+    CLAIM_MAX_MIN,
+    CLAIMS_COMMAND,
+    HELD_SIGNALS,
+    Broker,
+    BrokerError,
+    Claim,
+    ClaimNotReleased,
+    ClaimStateUnknown,
+    warn,
+)
 from tt_harness.host.readback import BlockError, Picture
 from tt_harness.tools import REPO
 
@@ -511,13 +522,6 @@ def _load_doc(built, result, extra, board, toolchain, k, started, began) -> dict
     }
 
 
-# The board's claim, through the fpgas.online broker's CLI (the one way this script reaches
-# the broker). `claim` refuses a board whose in-use check is not "idle" ("in use", or
-# "unknown"), and so does this script.
-BROKER = ("uvx", "--refresh", "--from", "fpgas-online-mcp@latest", "fpgas-online")
-BROKER_TIMEOUT_S = 300.0
-CLAIM_MAX_MIN = 240  # the broker's limit
-CLAIM_MARGIN = 1.5  # the claim covers the plan's estimate this many times over
 # Estimates of one load, wall time: ssh, the upload of the bitstream and script,
 # openFPGALoader, the removal and the relay's exit (LOAD_OVERHEAD_S); the boot report with
 # its at-speed check (demo_console.BOOT_TIMEOUT_S, a limit, taken whole); the commands; the
@@ -526,185 +530,7 @@ CLAIM_MARGIN = 1.5  # the claim covers the plan's estimate this many times over
 LOAD_OVERHEAD_S = 60.0
 FB_READ_S = (320 * 240 + 64) * 10 / demo_console.BAUD + demo_console.FB_FRAME_WAIT_S
 COMMANDS_S = 4 * demo_console.COMMAND_TIMEOUT_S
-
-
-# The boards this script loads, by the broker's name: the one input (`run --board-id`), from
-# which the host, port and UART follow. The broker gives none of them (its `status` and
-# `boards` answers carry the id, condition and in-use verdict only), so they are here, in one
-# place (docs/arty-boards.md: ps1 pi3, port 10322, the Arty with USB serial 210319A43AD3).
-BOARDS = {
-    "ps1:pi3": hw.Board(
-        host="ps1.fpgas.online",
-        port=10322,
-        uart="/dev/serial/by-id/usb-Digilent_Digilent_USB_Device_210319A43AD3-if01-port0",
-    ),
-}
-CLAIMS_COMMAND = " ".join((*BROKER, "claims"))
-
-
-class BrokerError(RuntimeError):
-    """The broker refused or failed, and no claim of ours is held."""
-
-
-class ClaimNotReleased(BrokerError):
-    """A claim we hold (`claim_id`) could not be released: it is still held."""
-
-    def __init__(self, claim_id: str, why: object) -> None:
-        super().__init__(f"the claim {claim_id} was not released: {why}")
-        self.claim_id = claim_id
-        self.why = why
-
-
-class ClaimStateUnknown(BrokerError):
-    """The broker may or may not hold a claim for us, and its claim_id is not known."""
-
-
-class BrokerUnanswered(BrokerError):
-    """The broker command ended without an answer: killed by a signal, or stopped at
-    `BROKER_TIMEOUT_S`. What it did is not known (a claim may have been made)."""
-
-
-@dataclass(frozen=True)
-class Claim:
-    claim_id: str
-    board: str
-    expires: datetime  # UTC
-
-    def left_s(self) -> float:
-        return (self.expires - datetime.now(UTC)).total_seconds()
-
-
-def broker_cli(args: list[str]) -> dict:
-    """One broker command (`BROKER` + `args` + `--json`), its JSON answer; `BrokerError`
-    when it fails (its own message, capped)."""
-    try:
-        done = subprocess.run(
-            [*BROKER, *args, "--json"],
-            capture_output=True,
-            text=True,
-            timeout=BROKER_TIMEOUT_S,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as e:
-        raise BrokerUnanswered(f"the broker command {args[0]} did not end: {e}") from e
-    except OSError as e:
-        raise BrokerError(f"the broker command {args[0]} could not run: {e}") from e
-    if done.returncode < 0:
-        name = signal.Signals(-done.returncode).name
-        raise BrokerUnanswered(f"the broker command {args[0]} was killed by {name}")
-    if done.returncode != 0:
-        said = " ".join(done.stderr.split())[-400:]
-        raise BrokerError(f"the broker refused {args[0]} (status {done.returncode}): {said}")
-    try:
-        return json.loads(done.stdout)
-    except ValueError as e:
-        raise BrokerError(f"the broker's answer to {args[0]} is not JSON: {e}") from e
-
-
-def _capped(doc: object) -> str:
-    return repr(doc)[:400]
-
-
-class Broker:
-    """Claims and releases a board through `call` (`broker_cli`; a fake in the tests).
-
-    Once the broker's answer names a claim_id, that claim is ours, and `held` names it
-    until it is released: `claim` releases it itself on every way out but returning it (an
-    unusable answer, a claim that is not idle or is of another board, Ctrl-C), and returns
-    it still `held`, for the caller to release. A release that fails is `ClaimNotReleased`
-    (and the claim is no longer `held`: it is the caller's WARNING). Without a claim_id (an
-    answer without one, Ctrl-C while the broker was claiming, a broker command killed by a
-    signal or stopped at its time limit) the state is `ClaimStateUnknown`."""
-
-    def __init__(self, call=broker_cli) -> None:
-        self._call = call
-        self.held: str | None = None
-
-    def claim(self, board: str, purpose: str, minutes: int) -> Claim:
-        try:
-            doc = self._call(["claim", board, "--purpose", purpose, "--minutes", str(minutes)])
-            self.held = _claim_id(doc)
-            if self.held is None:
-                raise ClaimStateUnknown(
-                    f"the broker's claim answer has no claim_id: {_capped(doc)}"
-                )
-            return _parsed(doc, self.held, board)  # still held: the caller releases it
-        except BaseException as e:
-            claim_id = self.held
-            if claim_id is None:
-                if isinstance(e, KeyboardInterrupt):  # its cause: a signal is raised again
-                    raise ClaimStateUnknown("interrupted while the broker was claiming") from e
-                if isinstance(e, BrokerUnanswered):
-                    raise ClaimStateUnknown(str(e)) from e
-                raise
-            try:
-                self.release(claim_id)
-            except ClaimNotReleased as r:  # both: why it was released, and why that failed
-                raise ClaimNotReleased(
-                    claim_id, f"{r.why}; it was being released because {type(e).__name__}: {e}"
-                ) from e
-            raise
-
-    def release(self, claim_id: str) -> None:
-        """Release `claim_id`, with SIGTERM, SIGHUP and Ctrl-C ignored while the broker
-        releases it (a second one would stop the release; it ends by `BROKER_TIMEOUT_S`)."""
-        try:
-            with _signals_held():
-                self._call(["release", claim_id])
-        except Exception as e:
-            raise ClaimNotReleased(claim_id, f"{type(e).__name__}: {e}") from e
-        except KeyboardInterrupt:
-            raise ClaimNotReleased(claim_id, "interrupted while releasing") from None
-        finally:
-            if self.held == claim_id:
-                self.held = None  # released, or the caller's WARNING
-
-
-@contextlib.contextmanager
-def _signals_held():
-    """SIGTERM, SIGHUP and SIGINT ignored inside (on the main thread; elsewhere signals are
-    not delivered anyway), their handlers put back after. The broker's process inherits the
-    ignoring."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    old = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (*HELD_SIGNALS, signal.SIGINT)}
-    try:
-        yield
-    finally:
-        for sig, handler in old.items():
-            signal.signal(sig, handler)
-
-
-def _claim_id(doc: object) -> str | None:
-    found = doc.get("claim_id") if isinstance(doc, dict) else None
-    return found if isinstance(found, str) and found else None
-
-
-def _parsed(doc: dict, claim_id: str, board: str) -> Claim:
-    """The claim the broker's answer describes; `BrokerError` unless it is an idle `board`."""
-    try:
-        claim = Claim(
-            claim_id, str(doc["board"]), datetime.fromisoformat(doc["expires"]).astimezone(UTC)
-        )
-        verdict = doc["in_use"]["verdict"]
-    except (KeyError, TypeError, ValueError) as e:
-        raise BrokerError(
-            f"the broker's claim answer is unusable ({e!r}): {_capped(doc)}; released"
-        ) from e
-    if verdict != "idle" or claim.board != board:
-        raise BrokerError(
-            f"the claim of {board} is for {claim.board!r} with the in-use check "
-            f"{verdict!r}, not an idle {board}; released"
-        )
-    return claim
-
-
-def _warn(text: str) -> None:
-    """A warning the operator must act on, on stdout and stderr."""
-    line = f"*** WARNING: {text}"
-    print(line, flush=True)
-    print(line, file=sys.stderr, flush=True)
+CLAIM_MARGIN = 1.5  # the claim covers the plan's estimate this many times over
 
 
 def run_plan(ids: list[str], toolchains: list[str]) -> list[tuple[str, str, int]]:
@@ -796,9 +622,6 @@ def _cmd_run(
     raise stopped_by  # not reached: the process has ended by the signal
 
 
-HELD_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
-
-
 class Signalled(KeyboardInterrupt):
     """SIGTERM or SIGHUP (`signum`) while a claim may be held."""
 
@@ -868,14 +691,14 @@ def _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose) 
         try:
             claim = broker.claim(args.board_id, purpose, minutes)
         except ClaimNotReleased as e:
-            _warn(
+            warn(
                 f"{e}. It is still held: release it with "
                 f"`{' '.join((*BROKER, 'release', e.claim_id))}`"
             )
             _raise_signal(e)
             return 2
         except ClaimStateUnknown as e:
-            _warn(
+            warn(
                 f"the state of the claim of {args.board_id} is unknown ({e}). Check it with "
                 f"`{CLAIMS_COMMAND}` and release any claim of ours"
             )
@@ -904,7 +727,7 @@ def _claimed_run(args, broker, board, runner, plan, prepared, minutes, purpose) 
                 released = True
                 print(f"released {held}", flush=True)
             except ClaimNotReleased as e:
-                _warn(
+                warn(
                     f"{e}. It is still held: release it with "
                     f"`{' '.join((*BROKER, 'release', held))}`"
                 )

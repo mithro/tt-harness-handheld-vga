@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -25,7 +26,7 @@ from tt_harness import (
 from tt_harness.compare.recorder import frame_length
 from tt_harness.core.stimulus import RESET_CLOCKS
 from tt_harness.demo.validate import DemoError
-from tt_harness.host import demo_console, frame
+from tt_harness.host import broker, demo_console, frame
 from tt_harness.host import run as hw
 from tt_harness.tools import REPO
 
@@ -247,7 +248,8 @@ def build_parser() -> argparse.ArgumentParser:
         "run-demo",
         help="build the demo bitstream, run it on a real board, check it at speed; print JSON",
         description=(
-            "Build the demo bitstream, load it on a board through its host over SSH, and over "
+            "Build the demo bitstream, claim the board through the fpgas.online broker, load "
+            "the bitstream through the board's host over SSH, and over "
             "its console: read the boot report, the seven-segment and slot state and the VGA "
             "mode, run the at-speed check over the reference's span and read the framebuffer "
             "back. Print the result as JSON. Exit 0 when both verdicts are exact, 1 for a "
@@ -259,9 +261,14 @@ def build_parser() -> argparse.ArgumentParser:
     rd_p.add_argument(
         "--demo", required=True, type=Path, help="demo.json with one entry, for this project"
     )
-    rd_p.add_argument("--host", required=True, help="the board host (SSH)")
-    rd_p.add_argument("--port", type=_positive_int, required=True, help="its SSH port")
-    rd_p.add_argument("--uart", required=True, help="the board's /dev/serial/by-id/... path")
+    rd_p.add_argument(
+        "--board-id",
+        required=True,
+        choices=sorted(broker.BOARDS),
+        help="the fpgas.online broker's name of the board: its host, port and UART follow "
+        "from it, and the board is claimed through the broker before the load and released "
+        "after",
+    )
     rd_p.add_argument("--user", default="pi", help="SSH user (default: pi)")
     rd_p.add_argument("--board", default="arty", choices=sorted(demo_build.BOARDS))
     rd_p.add_argument("--toolchain", default="vivado", choices=demo_build.TOOLCHAINS)
@@ -711,7 +718,8 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
         return 2
     step = "board"
     try:
-        board = hw.Board(host=args.host, port=args.port, uart=args.uart, user=args.user)
+        found = broker.BOARDS[args.board_id]
+        board = hw.Board(host=found.host, port=found.port, uart=found.uart, user=args.user)
         hw.check_board(board)
         step = "reference"
         ref = verdict.load_reference(
@@ -746,12 +754,25 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
             f"{where}: {'reusing' if built.reused else 'built'} {built.bitstream}",
             file=sys.stderr,
         )
-        step = "run"
+        step = "claim"
         out_dir = args.out_dir or (
             REPO / "work" / "demo-runs" / project.shuttle / project.macro / args.toolchain
         )
         runner = hw.SshRunner(board, known_hosts=args.known_hosts)
-        result = hw.run_demo(built, board, ref, out_dir=out_dir, runner=runner)
+        minutes = claim_minutes(built, demo_build.BOARDS[args.board].FB_SIZE)
+        with broker.claimed(
+            broker.Broker(), args.board_id, f"tt-harness run-demo {project.id}", minutes
+        ) as claim:
+            print(
+                f"{where}: claimed {claim.board} until {claim.expires:%H:%M} UTC "
+                f"({claim.claim_id})",
+                file=sys.stderr,
+            )
+            step = "run"
+            result = hw.run_demo(built, board, ref, out_dir=out_dir, runner=runner)
+    except broker.BrokerError as e:
+        print(f"{where}: no claim of {args.board_id}, not loading: {e}", file=sys.stderr)
+        return 2
     except DemoError as e:
         print(f"{where}: demo.json: {'; '.join(e.errors)}", file=sys.stderr)
         return 2
@@ -795,6 +816,14 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
         _VERDICT_EXIT[result.atspeed.kind], _VERDICT_EXIT[result.framebuffer_match.verdict.kind]
     )
     return 2 if error else code
+
+
+def claim_minutes(built: demo_build.DemoBuildResult, fb_size: tuple[int, int]) -> int:
+    """The claim `run-demo` asks for: the load's worst case (the session's open and close,
+    `run.SESSION_WORST_S`, and the checks, `demo_console.checks_worst_s`), in whole minutes,
+    and one minute more for the broker's own commands (the broker cannot extend a claim)."""
+    worst_s = hw.SESSION_WORST_S + demo_console.checks_worst_s(built, fb_size)
+    return math.ceil(worst_s / 60) + 1
 
 
 def demo_doc(result: demo_console.DemoRunResult) -> dict:

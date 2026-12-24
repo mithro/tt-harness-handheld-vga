@@ -15,6 +15,7 @@ import dataclasses
 import hashlib
 import json
 import zlib
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from test_readback import CLOCK_HZ, _dump, _readback_of
 
 from tt_harness import cli, demo_build, verdict
 from tt_harness.demo.validate import gamepad_bits
-from tt_harness.host import board_host, demo_console, readback, run
+from tt_harness.host import board_host, broker, demo_console, readback, run
 from tt_harness.host.demo_console import Console, ConsoleError
 from tt_harness.host.readback import Picture
 from tt_harness.soc import limits
@@ -568,7 +569,34 @@ def test_the_board_host_console_stops_when_its_directory_goes(tmp_path: Path) ->
 # the sub-command -----------------------------------------------------------------------------
 
 
-def _cli_env(tmp_path: Path, monkeypatch, firmware: FakeFirmware):
+class FakeBroker:
+    """The broker's CLI (`broker.broker_cli`): a claim of the board asked for, until an hour
+    from now, idle; `events` (shared with the board host's, when given) records each call.
+    Never the real broker."""
+
+    def __init__(self, events: list, *, refuse: bool = False, release_fails: bool = False):
+        self.events = events
+        self.refuse = refuse
+        self.release_fails = release_fails
+
+    def __call__(self, args: list[str]) -> dict:
+        self.events.append(("broker", args[0]))
+        if args[0] == "claim":
+            if self.refuse:
+                raise broker.BrokerError("the broker refused claim (status 1): in use")
+            expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+            return {
+                "claim_id": "c-7",
+                "board": args[1],
+                "expires": expires,
+                "in_use": {"verdict": "idle"},
+            }
+        if self.release_fails:
+            raise broker.BrokerError("the broker refused release (status 1): boom")
+        return {"released": args[1]}
+
+
+def _cli_env(tmp_path: Path, monkeypatch, firmware: FakeFirmware, **broker_kw):
     from test_cli_run_compare import MANIFEST
 
     monkeypatch.setenv("TT_VIDEOS_REPO", str(MANIFEST))
@@ -582,7 +610,16 @@ def _cli_env(tmp_path: Path, monkeypatch, firmware: FakeFirmware):
         return build_result(tmp_path)
 
     monkeypatch.setattr(cli.demo_build, "build", fake_build)
-    monkeypatch.setattr(cli.hw, "SshRunner", lambda board, known_hosts: DemoHost(firmware))
+    host = DemoHost(firmware)
+    hosts = []
+
+    def runner(board, known_hosts):
+        hosts.append(board)
+        return host
+
+    monkeypatch.setattr(cli.hw, "SshRunner", runner)
+    fake = FakeBroker(host.events, **broker_kw)
+    monkeypatch.setattr(broker, "broker_cli", fake)
     demo = tmp_path / "demo.json"
     demo.write_text("{}")
     argv = [
@@ -590,15 +627,12 @@ def _cli_env(tmp_path: Path, monkeypatch, firmware: FakeFirmware):
         ID,
         "--demo",
         str(demo),
-        "--host",
-        BOARD.host,
-        "--port",
-        str(BOARD.port),
-        "--uart",
-        UART,
+        "--board-id",
+        "ps1:pi3",
         "--out-dir",
         str(tmp_path / "out"),
     ]
+    _cli_env.host, _cli_env.hosts = host, hosts
     return argv, builds
 
 
@@ -616,6 +650,80 @@ def test_cli_run_demo_prints_the_verdicts(tmp_path: Path, monkeypatch, capsys) -
     assert doc["mode"]["name"] == "640x480@60"
     assert "SEVENSEG" not in err
     assert f"run-demo: {ID}: built " in err
+
+
+def test_cli_run_demo_claims_the_board_id_s_board_before_the_load_and_releases_it(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware())
+    assert cli.main(argv) == 0
+    host = _cli_env.host
+    assert _cli_env.hosts == [
+        run.Board(
+            host=broker.BOARDS["ps1:pi3"].host, port=10322, uart=broker.BOARDS["ps1:pi3"].uart
+        )
+    ]
+    claim = host.events.index(("broker", "claim"))
+    release = host.events.index(("broker", "release"))
+    assert claim < host.index("probe") < host.index("openFPGALoader")
+    assert host.events.index(("close",)) < release == len(host.events) - 1
+    err = capsys.readouterr().err
+    assert "claimed ps1:pi3 until " in err and "(c-7)" in err and "released c-7" in err
+
+
+def test_cli_run_demo_without_a_claim_loads_nothing(tmp_path: Path, monkeypatch, capsys) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware(), refuse=True)
+    assert cli.main(argv) == 2
+    host = _cli_env.host
+    assert ("broker", "claim") in host.events
+    assert not any(e[0] == "start" or e[0] == "duplex" for e in host.events)
+    assert not host.loaded
+    err = capsys.readouterr().err
+    assert "no claim of ps1:pi3, not loading" in err and "in use" in err
+
+
+def test_cli_run_demo_releases_the_claim_when_the_run_fails(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware())
+
+    def failed(*a, **k):
+        raise run.RunError("the load failed")
+
+    monkeypatch.setattr(cli.hw, "run_demo", failed)
+    assert cli.main(argv) == 2
+    assert [e for e in _cli_env.host.events if e[0] == "broker"] == [
+        ("broker", "claim"),
+        ("broker", "release"),
+    ]
+    assert "run: the load failed" in capsys.readouterr().err
+
+
+def test_cli_run_demo_warns_loudly_when_the_release_fails(
+    tmp_path: Path, monkeypatch, capfd
+) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware(), release_fails=True)
+    assert cli.main(argv) == 0  # the verdicts stand; the claim expires with its minutes
+    out = capfd.readouterr()
+    for stream in (out.out, out.err):
+        assert "*** WARNING: the claim c-7 was not released" in stream
+        assert broker.release_command("c-7") in stream
+
+
+def test_cli_run_demo_has_one_way_to_name_a_board() -> None:
+    parser = cli.build_parser()
+    for flag in ("--host", "--port", "--uart"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(
+                ["run-demo", ID, "--demo", "d.json", "--board-id", "ps1:pi3", flag, "x"]
+            )
+
+
+def test_the_claim_covers_the_load_s_worst_case(tmp_path: Path) -> None:
+    built = build_result(tmp_path)
+    worst = run.SESSION_WORST_S + demo_console.checks_worst_s(built, (320, 240))
+    minutes = cli.claim_minutes(built, (320, 240))
+    assert worst <= (minutes - 1) * 60 < worst + 60
 
 
 def test_cli_run_demo_shows_sevenseg_error_loudly(tmp_path: Path, monkeypatch, capsys) -> None:

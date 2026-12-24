@@ -19,7 +19,8 @@ from types import SimpleNamespace
 import pytest
 from board_fakes import UART
 
-from tt_harness.host import demo_console, readback
+from tt_harness.host import broker, demo_console, readback
+from tt_harness.host import broker as broker_mod
 from tt_harness.host import run as hw
 from tt_harness.host.readback import Picture
 
@@ -468,9 +469,9 @@ def test_ctrl_c_while_reading_the_claim_answer_still_releases_it(
     def interrupted(text):
         raise KeyboardInterrupt
 
-    # The script's name for datetime, so that reading the answer's expiry is interrupted.
+    # The broker module's name for datetime, so that reading the answer's expiry is interrupted.
     monkeypatch.setattr(
-        script, "datetime", SimpleNamespace(fromisoformat=interrupted, now=datetime.now)
+        broker, "datetime", SimpleNamespace(fromisoformat=interrupted, now=datetime.now)
     )
     with pytest.raises(KeyboardInterrupt):
         _run(script, run_env, cli)
@@ -806,7 +807,7 @@ def test_a_claim_is_released_even_when_stopped_right_after_the_broker_answered(
     def parsed(doc, claim_id, board):
         return script.Claim(claim_id, board, Late())
 
-    monkeypatch.setattr(script, "_parsed", parsed)
+    monkeypatch.setattr(broker, "_parsed", parsed)
     cli = FakeCli(script)
     with pytest.raises(KeyboardInterrupt):
         _run(script, run_env, cli)
@@ -821,8 +822,8 @@ def test_a_claim_is_released_even_when_stopped_right_after_the_broker_answered(
 def test_a_broker_command_that_ends_unanswered_leaves_the_claim_unknown(
     script, run_env, monkeypatch, capfd, broker
 ) -> None:
-    monkeypatch.setattr(script, "BROKER", broker)
-    monkeypatch.setattr(script, "BROKER_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(broker_mod, "BROKER", broker)
+    monkeypatch.setattr(broker_mod, "BROKER_TIMEOUT_S", 0.5)
     with pytest.raises(script.ClaimStateUnknown, match="killed by SIGTERM|did not end"):
         script.Broker().claim("ps1:pi3", "p", 30)
     assert script._cmd_run(run_env.args, script.Broker(), runner=object()) == 2
