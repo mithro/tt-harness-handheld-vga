@@ -442,7 +442,9 @@ def build_openxc7(out_dir: Path, seed: int = 1) -> LinkBuildResult:
         "--fasm",
         str(fasm),
     ]
-    text = _step(log, "place and route (nextpnr-xilinx)", cmd, out_dir)
+    text = _step(
+        log, "place and route (nextpnr-xilinx)", cmd, out_dir, env=tools.nextpnr_env(MAX_JOBS)
+    )
     (out_dir / "nextpnr.log").write_text(text)
     db = PRJXRAY_DB / "artix7"
     frames = out_dir / f"{top}.frames"

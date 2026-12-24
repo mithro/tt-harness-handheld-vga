@@ -10,13 +10,14 @@ they are absent.  Outputs and per-step logs go to build/toolchain/<part>/.
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from tt_harness import tools
 
 pytestmark = pytest.mark.toolchain
 
@@ -48,10 +49,11 @@ SYNC_WORD = bytes.fromhex("aa995566")
 
 
 def run_step(name: str, cmd: list[str], build: Path, stdout_to: Path | None = None) -> str:
-    """Run one flow step, keeping its full output in build/<name>.log."""
+    """Run one flow step, keeping its full output in build/<name>.log. nextpnr-xilinx's
+    OpenMP threads are capped at 16 (`tools.nextpnr_env`), as in every build."""
     scratch = REPO / "tmp"
     scratch.mkdir(exist_ok=True)
-    env = dict(os.environ, TMPDIR=str(scratch))
+    env = dict(tools.nextpnr_env(16), TMPDIR=str(scratch))
     logfile = build / f"{name}.log"
     with open(logfile, "w") as lf:
         lf.write(f"$ {' '.join(cmd)}\n")
