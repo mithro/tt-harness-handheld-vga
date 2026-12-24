@@ -364,6 +364,9 @@ The framebuffer as one binary block, all numbers little-endian, then `ok`:
 With the project clock running and a signal, the firmware first waits for two changes of
 `vga_frames` (at most 200 ms, else `error`), then clears `slot_clock_enable` while it sends,
 and sets it back before `ok`. A 320 × 240 block takes about 6.7 s at 115200 baud.
+So an `fb` read stops the project clock for those seconds, and the runner's steps that fell
+due meanwhile run at once when it ends, on a design whose clock was stopped (`runner_tick`
+never moves their nominal times).
 
 [`tt_harness/host/readback.py`](../tt_harness/host/readback.py) decodes the block; a block
 cut short or with a bad CRC is a `BlockError`.
