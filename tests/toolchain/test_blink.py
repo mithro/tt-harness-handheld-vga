@@ -3,7 +3,8 @@
 
 Runs yosys -> nextpnr-xilinx -> fasm2frames -> xc7frames2bit for each target
 part using the tools installed by scripts/setup_toolchains.py, and skips when
-they are absent.  Outputs and per-step logs go to build/toolchain/<part>/.
+they are absent.  Outputs and per-step logs go to the test's own temporary directory
+(under pytest's `--basetemp`), never a fixed one.
 
     uv run pytest tests/toolchain -v
 """
@@ -11,7 +12,6 @@ they are absent.  Outputs and per-step logs go to build/toolchain/<part>/.
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -73,7 +73,9 @@ def run_step(name: str, cmd: list[str], build: Path, stdout_to: Path | None = No
 
 
 @pytest.mark.parametrize(("part", "xdc", "clock_mhz", "config_bytes"), TARGETS)
-def test_blink_bitstream(part: str, xdc: str, clock_mhz: float, config_bytes: int) -> None:
+def test_blink_bitstream(
+    part: str, xdc: str, clock_mhz: float, config_bytes: int, tmp_path: Path
+) -> None:
     if not TOOLCHAINS.is_dir():
         pytest.skip(".toolchains/ is absent; run: uv run scripts/setup_toolchains.py")
     chipdb = CHIPDB / f"{part}.bin"
@@ -82,10 +84,8 @@ def test_blink_bitstream(part: str, xdc: str, clock_mhz: float, config_bytes: in
     if missing:
         pytest.skip(f"toolchain incomplete, missing: {', '.join(missing)}")
 
-    build = REPO / "build" / "toolchain" / part
-    if build.exists():
-        shutil.rmtree(build)
-    build.mkdir(parents=True)
+    build = tmp_path / part
+    build.mkdir()
 
     run_step(
         "1-yosys",

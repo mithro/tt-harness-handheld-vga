@@ -146,20 +146,31 @@ uv run tt-harness --version
 uv run pytest -m "not toolchain and not vivado"
 ```
 
-Tests marked `toolchain` need `.toolchains/`; tests marked `vivado` need Vivado.
+### Tests
+
+The two suites, the ones every merge runs:
+
+| Suite | Command |
+|---|---|
+| fast | `uv run pytest -m "not toolchain and not vivado" -n 16 -q -W error` |
+| full | `uv run pytest -n 16 -q -W error` |
+
+The fast suite builds no bitstream and takes about a minute. The full suite adds the tests
+marked `toolchain` (they need `.toolchains/`) and `vivado` (they need Vivado), which build
+bitstreams. [`tests/conftest.py`](tests/conftest.py) puts all of those in one xdist group,
+`fpga`, and [`pyproject.toml`](pyproject.toml)'s `addopts` makes `--dist loadgroup` the
+default, so one worker runs them one after the other: one FPGA build at a time, each with at
+most 16 cores, whatever `-n` is. Every build of a test goes into its own directory under
+pytest's `--basetemp` (`tmp/pytest/`), never a fixed one.
+
 Tests marked `slow` (exhaustive simulation sweeps) are skipped unless `--run-slow` is given or
-`-m` names `slow`; run them before merging changes to the code they cover:
+`-m` names `slow`; run them before merging changes to the code they cover, for example for
+the slot and the at-speed check:
 
 ```sh
-uv run pytest -m "not toolchain and not vivado"   # fast
-uv run pytest tests/test_slot.py tests/test_atspeed.py tests/test_atspeed_abort.py --run-slow -m "not vivado" -q -W error   # everything for the slot / at-speed check
-```
-
-Parallel (pytest-xdist; `-n` is not a default because FPGA-build tests must run one at a time,
-so use it only with the markers that leave those out):
-
-```sh
-uv run pytest -m "not toolchain and not vivado" -n 16 --dist loadgroup -q -W error   # fast, parallel
 uv run pytest tests/test_slot.py tests/test_atspeed.py tests/test_atspeed_abort.py tests/test_atspeed_pins.py \
-    tests/test_atspeed_random.py tests/test_crossing.py tests/test_slot_order.py tests/test_cdc_structure.py --run-slow -m "not vivado" -n 16 --dist loadgroup -q -W error
+    tests/test_atspeed_random.py tests/test_crossing.py tests/test_slot_order.py tests/test_cdc_structure.py \
+    --run-slow -m "not vivado" -n 16 -q -W error
 ```
+
+Tests marked `board` use a real board and run only with `--board`.

@@ -44,7 +44,8 @@ pythondata-software-picolibc = { git = "https://github.com/litex-hub/pythondata-
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--basetemp=tmp/pytest"
+# loadgroup: the FPGA tests share one xdist group (tests/conftest.py), one build at a time.
+addopts = "--basetemp=tmp/pytest --dist loadgroup"
 markers = [
     "toolchain: needs the open-source toolchains installed under .toolchains/",
     "vivado: needs a Vivado installation",

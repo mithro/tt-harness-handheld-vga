@@ -55,3 +55,29 @@ def test_slow_tests_run_only_when_asked_for(run_slow: bool, expr: str, selected:
     assert bool(slow.markers) is (not selected)
     if slow.markers:
         assert slow.markers[0].kwargs["reason"] == "slow: run with --run-slow"
+
+
+class _Marked:
+    def __init__(self, *names: str) -> None:
+        self.names = names
+        self.markers: list = []
+
+    def get_closest_marker(self, name: str):
+        return object() if name in self.names else None
+
+    def add_marker(self, marker) -> None:
+        self.markers.append(marker)
+
+
+def test_every_fpga_test_is_in_the_one_xdist_group() -> None:
+    """`toolchain` and `vivado` tests share `xdist_group("fpga")`, so that under
+    `--dist loadgroup` (pyproject's default) one worker runs every FPGA build in turn."""
+    items = [_Marked("toolchain"), _Marked("vivado"), _Marked("toolchain", "vivado"), _Marked()]
+    conftest.pytest_collection_modifyitems(_Config(run_slow=True), items)
+    groups = [[m.args for m in i.markers if m.name == "xdist_group"] for i in items]
+    assert groups == [[("fpga",)], [("fpga",)], [("fpga",)], []]
+
+
+def test_loadgroup_is_the_default_distribution() -> None:
+    text = (conftest.Path(conftest.__file__).parent.parent / "pyproject.toml").read_text()
+    assert "--dist loadgroup" in text

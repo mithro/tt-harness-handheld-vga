@@ -21,7 +21,6 @@ from tt_harness.boards.gamebub import link_build, link_top
 from tt_harness.boards.gamebub.platform import Platform
 
 REPO = Path(__file__).resolve().parent.parent.parent
-OUT = REPO / "build" / "gamebub-link"
 SYNC_WORD = bytes.fromhex("aa995566")
 
 
@@ -33,9 +32,9 @@ def _assert_bitstream(path: Path) -> None:
     assert abs(len(bit) - 30_606_304 // 8) < 1024
 
 
-def test_top_has_the_board_ports() -> None:
+def test_top_has_the_board_ports(tmp_path: Path) -> None:
     platform = Platform("vivado")
-    top_v, _ = link_top.top_verilog(platform, OUT / "ports" / "link_top.v")
+    top_v, _ = link_top.top_verilog(platform, tmp_path / "link_top.v")
     text = top_v.read_text()
     for port in ("clk50", "mcu_qspi_clk", "mcu_qspi_cs_n", "mcu_irq", "pmod", "tp"):
         assert re.search(rf"\b{port}\b", text), port
@@ -48,7 +47,7 @@ def test_top_has_the_board_ports() -> None:
 
 
 @pytest.mark.toolchain
-def test_openxc7_builds_with_spi_constrained_at_40mhz() -> None:
+def test_openxc7_builds_with_spi_constrained_at_40mhz(tmp_path: Path) -> None:
     if not (tools.TOOLCHAINS / "openxc7").is_dir():
         pytest.skip(".toolchains/ is absent; run: uv run scripts/setup_toolchains.py")
     required = [
@@ -58,7 +57,7 @@ def test_openxc7_builds_with_spi_constrained_at_40mhz() -> None:
     ]
     if any(p is None or not Path(p).exists() for p in required):
         pytest.skip("openXC7 toolchain or the xc7a100tcsg324-1 chip database is missing")
-    result = link_build.build_openxc7(OUT / "openxc7")
+    result = link_build.build_openxc7(tmp_path / "openxc7")
     _assert_bitstream(result.bitstream)
     assert set(result.clocks) == {"sys", "spi"}
     spi_mhz, spi_slack, spi_hold = result.clocks["spi"]
@@ -70,10 +69,10 @@ def test_openxc7_builds_with_spi_constrained_at_40mhz() -> None:
 
 
 @pytest.mark.vivado
-def test_vivado_builds_with_spi_constrained_at_40mhz() -> None:
+def test_vivado_builds_with_spi_constrained_at_40mhz(tmp_path: Path) -> None:
     if tools.vivado_settings() is None:
         pytest.skip(f"Vivado is not installed at {tools.VIVADO_SETTINGS}")
-    result = link_build.build_vivado(OUT / "vivado")
+    result = link_build.build_vivado(tmp_path / "vivado")
     _assert_bitstream(result.bitstream)
     assert set(result.clocks) == {"sys", "spi", "spi_rd"}
     for name, mhz in (("sys", 50.0), ("spi", 40.0), ("spi_rd", 16.0)):

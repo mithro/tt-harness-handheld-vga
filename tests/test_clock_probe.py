@@ -11,7 +11,6 @@ measurement itself are made by `scripts/clock_probe_run.py`.
 
 from __future__ import annotations
 
-import functools
 import re
 from fractions import Fraction
 from pathlib import Path
@@ -27,7 +26,6 @@ from tt_harness.boards import arty_clock_probe_build as probe_build
 from tt_harness.boards.arty_clock_probe import Reading
 
 REPO = Path(__file__).resolve().parent.parent
-BUILD = REPO / "build" / "clock-probe"
 SYS = 20  # the system clock's period in simulator units
 DIVIDER = 2  # system clocks per UART bit in the simulations
 
@@ -273,16 +271,17 @@ def _programmed(job: cb.Build) -> dict[str, int]:
     return probe_build.programmed_mmcm(job.bitstream)
 
 
-@functools.cache
-def _open_build() -> cb.Build:
+@pytest.fixture(scope="session")
+def open_build(tmp_path_factory: pytest.TempPathFactory) -> cb.Build:
+    """One open-flow build of setting B for the session, in its own temporary directory."""
     if not cb.CHIPDB.is_dir() or tools.find("nextpnr-xilinx") is None:
         pytest.skip(".toolchains/ is absent; run: uv run scripts/setup_toolchains.py")
-    return probe_build.build("B", "openxc7", BUILD / "test-B-openxc7")
+    return probe_build.build("B", "openxc7", tmp_path_factory.mktemp("clock-probe-B-openxc7"))
 
 
 @pytest.mark.toolchain
-def test_clock_probe_open_flow_build() -> None:
-    job = _open_build()
+def test_clock_probe_open_flow_build(open_build: cb.Build) -> None:
+    job = open_build
     domains = job.facts["domains"]
     assert sorted(domains) == ["input", "project:BUFG", "project:BUFGCE"]
     assert all(d.met for d in domains.values()), domains
@@ -300,7 +299,7 @@ def test_clock_probe_open_flow_build() -> None:
 
 
 @pytest.mark.toolchain
-def test_clock_probe_open_flow_uses_the_dedicated_feedback() -> None:
+def test_clock_probe_open_flow_uses_the_dedicated_feedback(open_build: cb.Build) -> None:
     """The open-flow bitstream feeds the MMCM's CLKFBIN from its own CLKFBOUT.
 
     Until Task 7d this test pinned the opposite, a known defect: with COMPENSATION INTERNAL
@@ -308,7 +307,7 @@ def test_clock_probe_open_flow_uses_the_dedicated_feedback() -> None:
     never locked on the board. The build itself now refuses such a bitstream
     (`clock_build.feedback_gate`); this reads the decoded bitstream once more by name.
     """
-    job = _open_build()
+    job = open_build
     assert job.facts["feedback"] == "CMT_LR_LOWER_B_CLKFBOUT2IN"
     probe_build.programmed_mmcm(job.bitstream)
     assert probe_build.feedback_source(job.bitstream) == "CMT_LR_LOWER_B_CLKFBOUT2IN"
@@ -317,10 +316,10 @@ def test_clock_probe_open_flow_uses_the_dedicated_feedback() -> None:
 
 
 @pytest.mark.vivado
-def test_clock_probe_vivado_build() -> None:
+def test_clock_probe_vivado_build(tmp_path: Path) -> None:
     if tools.vivado_settings() is None:
         pytest.skip("Vivado 2025.2 is not installed")
-    job = probe_build.build("B", "vivado", BUILD / "test-B-vivado")
+    job = probe_build.build("B", "vivado", tmp_path / "B-vivado")
     domains = job.facts["domains"]
     assert sorted(domains) == ["input", "project"]
     assert all(d.met for d in domains.values()), domains

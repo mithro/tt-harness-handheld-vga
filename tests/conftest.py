@@ -8,6 +8,12 @@ A test session must not write into the default build tree `build/compare/`, whic
 the bitstreams the CLI and the pool script built and ran: `_default_build_tree_untouched`
 fails the session if a file there was created, removed or modified while it ran. (So do
 not run the tests while a build into that tree is in progress.)
+
+Tests marked `toolchain` or `vivado` build with the FPGA tools. Under xdist they are all put
+in one group, `xdist_group("fpga")`, and pyproject's `addopts` makes `--dist loadgroup` the
+default, so one worker runs them one after the other: one FPGA build at a time, whatever
+`-n` is (the global constraint, and the cause of the clock-build race when two workers
+built into one directory).
 """
 
 from __future__ import annotations
@@ -46,7 +52,16 @@ def slow_selected(config: pytest.Config) -> bool:
     return Expression.compile(expr).evaluate(lambda name: name == "slow")
 
 
+FPGA_GROUP = "fpga"
+FPGA_MARKERS = ("toolchain", "vivado")
+
+
+# First, before xdist's own hook reads the groups into the test ids.
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    for item in items:
+        if any(item.get_closest_marker(m) for m in FPGA_MARKERS):
+            item.add_marker(pytest.mark.xdist_group(FPGA_GROUP))
     if not slow_selected(config):
         skip_slow = pytest.mark.skip(reason=SLOW_REASON)
         for item in items:

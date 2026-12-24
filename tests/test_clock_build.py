@@ -5,13 +5,15 @@ Four builds: Arty A7-35T (100 MHz in) and Game Bub (50 MHz in), each with the op
 (marked `toolchain`) and Vivado (marked `vivado`). Each asserts that a bitstream exists, that
 both clock domains (the input clock and the MMCM output) are constrained at the right
 frequency and meet timing, and what the bitstream says about the fractional divider, the
-BUFGCE enable and the button pull-ups. Logs and reports are left in `build/clock/<board>-<tool>/`.
+BUFGCE enable and the button pull-ups. Each build is made once per test session, in its own
+directory under pytest's temporary directory (`--basetemp`, `clock-<board>-<tool>*/`), where
+its logs and reports are left; never in a fixed directory, which two sessions or two xdist
+workers would share.
 The findings are written up in docs/results/2026-11-spike-b-project-clock.md.
 """
 
 from __future__ import annotations
 
-import functools
 import re
 from pathlib import Path
 
@@ -22,7 +24,6 @@ from tt_harness import mmcm_fasm, tools
 from tt_harness.core.clocking import explicit_setting
 
 REPO = Path(__file__).resolve().parent.parent
-BUILD = REPO / "build" / "clock"
 SYNC_WORD = bytes.fromhex("aa995566")
 BOARDS = [pytest.param(cb.ARTY, id="arty"), pytest.param(cb.GAMEBUB, id="gamebub")]
 
@@ -48,28 +49,41 @@ def _frac_eighths(value: float) -> int:
     return round((value - int(value)) * 8)
 
 
-@functools.cache
-def _open(name: str) -> cb.Build:
-    board = cb.BOARDS[name]
-    _need_open()
-    return cb.openxc7_build(board, BUILD / f"{board.name}-openxc7")
+class _Builds:
+    """The session's clock builds, each made once, on first use, in its own directory from
+    `tmp_path_factory`."""
+
+    def __init__(self, factory: pytest.TempPathFactory) -> None:
+        self._factory = factory
+        self._done: dict[tuple[str, str], cb.Build] = {}
+
+    def get(self, name: str, tool: str) -> cb.Build:
+        if (name, tool) not in self._done:
+            board = cb.BOARDS[name]
+            if tool == "openxc7":
+                _need_open()
+                out = self._factory.mktemp(f"clock-{board.name}-{tool}")
+                self._done[name, tool] = cb.openxc7_build(board, out)
+            else:
+                _need_vivado()
+                out = self._factory.mktemp(f"clock-{board.name}-{tool}")
+                self._done[name, tool] = cb.vivado_build(board, out)
+        return self._done[name, tool]
 
 
-@functools.cache
-def _vivado(name: str) -> cb.Build:
-    board = cb.BOARDS[name]
-    _need_vivado()
-    return cb.vivado_build(board, BUILD / f"{board.name}-vivado")
+@pytest.fixture(scope="session")
+def builds(tmp_path_factory: pytest.TempPathFactory) -> _Builds:
+    return _Builds(tmp_path_factory)
 
 
 @pytest.fixture(params=BOARDS)
-def open_job(request) -> cb.Build:
-    return _open(request.param.name)
+def open_job(request, builds: _Builds) -> cb.Build:
+    return builds.get(request.param.name, "openxc7")
 
 
 @pytest.fixture(params=BOARDS)
-def vivado_job(request) -> cb.Build:
-    return _vivado(request.param.name)
+def vivado_job(request, builds: _Builds) -> cb.Build:
+    return builds.get(request.param.name, "vivado")
 
 
 # Settings ----------------------------------------------------------------------------------
@@ -338,8 +352,10 @@ def known_differences(board: cb.Board) -> dict[str, tuple[int, int]]:
 @pytest.mark.toolchain
 @pytest.mark.vivado
 @pytest.mark.parametrize("board", BOARDS)
-def test_open_and_vivado_mmcm_encodings_differ_as_documented(board: cb.Board) -> None:
-    jobs = {"open": _open(board.name), "vivado": _vivado(board.name)}
+def test_open_and_vivado_mmcm_encodings_differ_as_documented(
+    board: cb.Board, builds: _Builds
+) -> None:
+    jobs = {"open": builds.get(board.name, "openxc7"), "vivado": builds.get(board.name, "vivado")}
     decoded, routing = {}, {}
     for tag, job in jobs.items():
         # Each build has decoded its own bitstream for the feedback gate.
