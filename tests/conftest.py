@@ -56,7 +56,7 @@ FPGA_GROUP = "fpga"
 FPGA_MARKERS = ("toolchain", "vivado")
 
 
-# First, before xdist's own hook reads the groups into the test ids.
+# First, so every later hook sees the group (pytest-xdist reads it after collection).
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     for item in items:

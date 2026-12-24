@@ -81,3 +81,67 @@ def test_every_fpga_test_is_in_the_one_xdist_group() -> None:
 def test_loadgroup_is_the_default_distribution() -> None:
     text = (conftest.Path(conftest.__file__).parent.parent / "pyproject.toml").read_text()
     assert "--dist loadgroup" in text
+
+
+_GROUPED = """
+import os
+from pathlib import Path
+
+import pytest
+
+OUT = Path(os.environ["GROUP_PROBE_OUT"])
+
+
+@pytest.mark.xdist_group("fpga")
+@pytest.mark.parametrize("k", range(8))
+def test_grouped(k):
+    (OUT / f"grouped-{k}").write_text(os.environ["PYTEST_XDIST_WORKER"])
+
+
+@pytest.mark.parametrize("k", range(8))
+def test_free(k):
+    (OUT / f"free-{k}").write_text(os.environ["PYTEST_XDIST_WORKER"])
+"""
+
+
+def test_the_installed_xdist_runs_one_group_on_one_worker(tmp_path) -> None:
+    """The pytest and pytest-xdist installed here really keep a group on one worker: with
+    pytest 9.2, pytest-xdist 3.8.0 spread it over all of them, silently."""
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_grouped.py").write_text(_GROUPED)
+    out = tmp_path / "out"
+    out.mkdir()
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(tmp_path / "pytest.ini"),
+            "--rootdir",
+            str(tmp_path),
+            "--basetemp",
+            str(tmp_path / "basetemp"),
+            "-p",
+            "no:cacheprovider",
+            "-n",
+            "4",
+            "--dist",
+            "loadgroup",
+            "-q",
+            str(tmp_path / "test_grouped.py"),
+        ],
+        check=False,
+        cwd=tmp_path,
+        env=dict(os.environ, GROUP_PROBE_OUT=str(out)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    grouped = {(out / f"grouped-{k}").read_text() for k in range(8)}
+    assert len(grouped) == 1, f"the group ran on {sorted(grouped)}"

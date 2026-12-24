@@ -21,7 +21,9 @@ tt-harness = "tt_harness.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "pytest-xdist>=3.8.0",
+    # 3.9.0: 3.8.0's loadgroup renamed node ids through a field pytest 9.2 no longer
+    # reads, so under pytest 9.2 it spread one group over every worker without a word.
+    "pytest-xdist>=3.9.0",
     "ruff",
 ]
 
