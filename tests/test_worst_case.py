@@ -21,8 +21,8 @@ import pytest
 import time_census
 
 from tt_harness.boards import arty_demo
+from tt_harness.host import broker, run
 from tt_harness.host import demo_console as dc
-from tt_harness.host import run
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "demo_pool_run.py"
@@ -58,7 +58,7 @@ def test_the_checks_figure_is_the_boot_the_commands_the_mode_and_the_read_back()
     fb = (320 * 240 + 64) * 10 / dc.BAUD * 1.5 + dc.FB_FRAME_WAIT_S + c
     assert dc.fb_timeout_s(320, 240) == fb
     assert dc.checks_worst_s(build, (320, 240)) == (
-        dc.boot_worst_s(build) + 3 * c + dc.MODE_WORST_S + fb
+        dc.boot_worst_s(build) + 4 * c + dc.MODE_WORST_S + fb
     )
 
 
@@ -208,7 +208,7 @@ def test_an_uncounted_constant_fails_the_census() -> None:
 
 def test_the_documented_grace_period_is_the_session_close_and_the_release(script) -> None:
     close = int(run.SESSION_CLOSE_WORST_S)
-    release = int(script.BROKER_TIMEOUT_S)
+    release = int(broker.BROKER_TIMEOUT_S)
     grace = close + release
     for text in (
         (ROOT / "docs" / "arty-boards.md").read_text(),

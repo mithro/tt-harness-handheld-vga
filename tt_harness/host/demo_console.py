@@ -500,8 +500,9 @@ def boot_worst_s(build: DemoBuildResult) -> float:
 
 def checks_worst_s(build: DemoBuildResult, fb_size: tuple[int, int]) -> float:
     """The longest `run_checks` can take, in firmware seconds: the boot, `seg`, `state`,
-    the mode (`MODE_WORST_S`), `atspeed` and the read-back of a `fb_size` framebuffer."""
-    return boot_worst_s(build) + 3 * COMMAND_TIMEOUT_S + MODE_WORST_S + fb_timeout_s(*fb_size)
+    the mode (`MODE_WORST_S`), `atspeed`, the `state` that times the read, and the read-back
+    of a `fb_size` framebuffer."""
+    return boot_worst_s(build) + 4 * COMMAND_TIMEOUT_S + MODE_WORST_S + fb_timeout_s(*fb_size)
 
 
 def wait_mode(console: Console, wait_s: float) -> Mode:
