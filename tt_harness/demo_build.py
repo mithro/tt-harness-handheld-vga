@@ -1579,7 +1579,8 @@ def build(
 
     Raises `DemoError` for an invalid `demo.json`, `ProjectClockError` for a project clock that
     cannot be made within 0.1%, `TimingError`, `CrossingError`, `InputDriverError` or
-    `BuildError` when a gate fails or a tool does. No bitstream is left on failure.
+    `BuildError` when a gate fails or a tool does, and `ValueError` for a project whose
+    manifest `uio_in` is not 0 (the slot drives it 0). No bitstream is left on failure.
 
     A build in `out_dir` with the same identity (`build_identity`) is returned as recorded,
     `reused`, without building (`reusable`); `demo.json` is validated first all the same.
@@ -1599,6 +1600,15 @@ def build(
     if project.id != project_id:
         raise ValueError(f"sources are for {project.id}, not {project_id}")
     entry = core.demo_entry(text, project.shuttle)  # DemoError: before anything is built
+    if project.uio_in != 0:
+        # The slot drives uio_in 0 (`core.slot`), and the reference is checked against the
+        # manifest's uio_in (`verdict.check_matches`): both verdicts would compare the design
+        # under one input with a reference made under another.
+        raise ValueError(
+            f"{project.id}: the manifest's uio_in is 0x{project.uio_in:02x}, but the demo "
+            "build drives uio_in 0: refused (its verdicts would be against a reference made "
+            "under another input)"
+        )
     identity = build_identity(project, sources, text, board, toolchain, atspeed_clocks, jobs=jobs)
     if (found := reusable(out_dir, identity)) is not None:
         return found

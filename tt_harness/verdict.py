@@ -196,7 +196,7 @@ def check_matches(ref: Reference, project: Project, reset_clocks: int) -> None:
     ):
         if theirs != ours:
             raise ReferenceMismatch(
-                f"{project.id}: reference {name} {theirs} differs from the compare build's "
+                f"{project.id}: reference {name} {theirs} differs from the build's "
                 f"{ours} ({ref.path})"
             )
 

@@ -231,7 +231,7 @@ def _stopped_build(
     calls.record(demo_build, "release_bitstream", release)
     sources = SimpleNamespace(
         project=SimpleNamespace(
-            id="tt07/tt_um_tinytapeout_dvd_screensaver", shuttle="tt07", commit="0" * 40
+            id="tt07/tt_um_tinytapeout_dvd_screensaver", shuttle="tt07", commit="0" * 40, uio_in=0
         ),
         needs_sv=False,
     )
@@ -346,7 +346,9 @@ def test_a_different_identity_or_a_changed_build_builds_again(
             out,
             atspeed_clocks=6_000_000,
             sources=SimpleNamespace(
-                project=SimpleNamespace(id=first.project, shuttle="tt07", commit="0" * 40),
+                project=SimpleNamespace(
+                    id=first.project, shuttle="tt07", commit="0" * 40, uio_in=0
+                ),
                 needs_sv=False,
             ),
         )
@@ -355,6 +357,30 @@ def test_a_different_identity_or_a_changed_build_builds_again(
     assert calls.names == ["flow", "release_bitstream"]
     assert again.reused is False
     assert again.bitstream.read_bytes() == b"bits"
+
+
+def test_a_project_with_a_nonzero_uio_in_is_refused_before_anything_is_built(
+    tmp_path: Path,
+) -> None:
+    """The slot drives uio_in 0, so a manifest uio_in other than 0 would make both verdicts
+    compare against a reference made under another input."""
+    sources = SimpleNamespace(
+        project=SimpleNamespace(
+            id="tt07/tt_um_tinytapeout_dvd_screensaver", shuttle="tt07", commit="0" * 40, uio_in=4
+        ),
+        needs_sv=False,
+    )
+    with pytest.raises(ValueError, match="uio_in is 0x04, but the demo build drives uio_in 0"):
+        demo_build.build(
+            "tt07/tt_um_tinytapeout_dvd_screensaver",
+            DEMO_STOPPED,
+            "arty",
+            "vivado",
+            tmp_path / "out",
+            atspeed_clocks=6_000_000,
+            sources=sources,
+        )
+    assert not (tmp_path / "out").exists()
 
 
 def _vcs(cwd: Path, *args: str) -> None:
