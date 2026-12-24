@@ -215,3 +215,12 @@ The only module that contains both clock domains. Everything else is in one doma
 - Game Bub display scan-out, I2S, overlay, core package, and the link's CPU-side mailboxes: plan 3.
 - The all-shuttle sweep: plan 4.
 - Partial reconfiguration: stages 2 and 3.
+- Three items of the [spec](../specs/2026-11-23-tt-harness-handheld-vga-design.md) this plan did not deliver (found by its final review;
+  the spec is not amended):
+  - Gamepad enable from the project's declared Pmods (spec, "Gamepad"). The firmware enables
+    the emulator only at the first gamepad step or console press. Plan 3 needs it for the
+    Game Bub's buttons.
+  - A best-effort crop from the measured sync for an unknown VGA mode (spec, "VGA
+    capture"). The firmware blanks the framebuffer instead.
+  - Standalone generated Verilog of the gamepad emulator and the stimulus sequencer (spec,
+    "Sharing and dependencies"). No plan has it yet.
