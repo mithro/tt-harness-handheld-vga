@@ -26,7 +26,7 @@ from tt_harness import (
 from tt_harness.compare.recorder import frame_length
 from tt_harness.core.stimulus import RESET_CLOCKS
 from tt_harness.demo.validate import DemoError
-from tt_harness.host import broker, demo_console, frame
+from tt_harness.host import broker, demo_console, frame, longmatch
 from tt_harness.host import run as hw
 from tt_harness.tools import REPO
 
@@ -252,9 +252,11 @@ def build_parser() -> argparse.ArgumentParser:
             "the bitstream through the board's host over SSH, and over "
             "its console: read the boot report, the seven-segment and slot state and the VGA "
             "mode, run the at-speed check over the reference's span and read the framebuffer "
-            "back. Print the result as JSON. Exit 0 when both verdicts are exact, 1 for a "
-            "mismatch or nondeterministic, 2 for inconclusive, a harness error display "
-            "(sevenseg_error) or any error."
+            "back. Print the result as JSON. Exit 0 when both verdicts are exact (the "
+            "framebuffer's may also be outside_reference: a read after the reference's span "
+            "that matches none of its frames, not checked), 1 for a mismatch or "
+            "nondeterministic, 2 for inconclusive, a harness error display (sevenseg_error) "
+            "or any error."
         ),
     )
     rd_p.add_argument("project", metavar="SHUTTLE/MACRO")
@@ -309,6 +311,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="shared reference files, <shuttle>/<macro>/ideal/reference.json, schema 3 "
         "(default: $TT_REFERENCE_DIR)",
+    )
+    rd_p.add_argument(
+        "--extend-reference",
+        action="store_true",
+        help="match a read after the reference's span (outside_reference) against a local "
+        "simulation extended up to the read's time, after the board is released "
+        "(tt_harness.host.longmatch)",
     )
     rd_p.set_defaults(func=_cmd_run_demo)
     pool.add_parser(sub)
@@ -471,7 +480,13 @@ def _cmd_build_demo(args: argparse.Namespace) -> int:
     return 0
 
 
-_VERDICT_EXIT = {"exact": 0, "mismatch": 1, "nondeterministic": 1, "inconclusive": 2}
+_VERDICT_EXIT = {
+    "exact": 0,
+    "outside_reference": 0,
+    "mismatch": 1,
+    "nondeterministic": 1,
+    "inconclusive": 2,
+}
 
 
 def _cmd_verdict(args: argparse.Namespace) -> int:
@@ -770,6 +785,11 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
             )
             step = "run"
             result = hw.run_demo(built, board, ref, out_dir=out_dir, runner=runner)
+        if args.extend_reference:  # after the release: the board is not held for it
+            step = "extend"
+            result = longmatch.extend(
+                result, sources, ref, built.prescreen_flagged, built.achieved_clock_hz
+            )
     except broker.BrokerError as e:
         print(f"{where}: no claim of {args.board_id}, not loading: {e}", file=sys.stderr)
         return 2
@@ -791,6 +811,7 @@ def _cmd_run_demo(args: argparse.Namespace) -> int:
         build.TimingError,
         hw.RunError,
         demo_console.ConsoleError,
+        reference.ReferenceError,
     ) as e:
         message = e.args[0] if isinstance(e, KeyError) and e.args else str(e)
         print(f"{where}: {step}: {' '.join(str(message).split())}", file=sys.stderr)
@@ -847,6 +868,9 @@ def demo_doc(result: demo_console.DemoRunResult) -> dict:
             "compared_pixels": match.compared_pixels,
             "reference_frames": match.reference_frames,
             "capture": None if match.capture is None else dataclasses.asdict(match.capture),
+            # when it was read (`readback.ReadTime`); None when no block came
+            "read": None if result.read is None else dataclasses.asdict(result.read),
+            "extended": longmatch.extension_doc(result.extended),
         },
         "boot": {**dataclasses.asdict(result.boot), "ok": result.boot.ok},
         "sevenseg": {

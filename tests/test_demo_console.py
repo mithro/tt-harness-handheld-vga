@@ -25,7 +25,7 @@ from test_readback import CLOCK_HZ, _dump, _readback_of
 
 from tt_harness import cli, demo_build, verdict
 from tt_harness.demo.validate import gamepad_bits
-from tt_harness.host import board_host, broker, demo_console, readback, run
+from tt_harness.host import board_host, broker, demo_console, longmatch, readback, run
 from tt_harness.host.demo_console import Console, ConsoleError
 from tt_harness.host.readback import Picture
 from tt_harness.soc import limits
@@ -93,6 +93,7 @@ class FakeFirmware:
         errors: dict[str, str] | None = None,
         noise: str = NOISE,
         modes_before: tuple[str, ...] = (),
+        state_ms: int = 200,
     ) -> None:
         if boot is None:  # the firmware's boot check gave the CRC `atspeed` answers
             boot = boot_ok(check_ok(samples, crc))
@@ -107,6 +108,7 @@ class FakeFirmware:
         self.errors = errors or {}
         self.noise = noise
         self.modes_before = list(modes_before)  # `mode` lines answered before MODE_OK
+        self.state_ms = state_ms  # the `t_ms` of every `state` answer (the release is at 0)
         self.commands: list[str] = []
 
     def write(self, data: bytes) -> None:
@@ -141,9 +143,9 @@ class FakeFirmware:
             ).encode()
         if word == "state":
             return (
-                b"state t_ms=200 ena=1 rst_n=1 clock_enable=1 ui_in=0 gamepad_enable=0 "
-                b"gamepad=0xffffff locked=1 running=1\nok\n"
-            )
+                f"state t_ms={self.state_ms} ena=1 rst_n=1 clock_enable=1 ui_in=0 "
+                "gamepad_enable=0 gamepad=0xffffff locked=1 running=1\nok\n"
+            ).encode()
         if word == "press":
             word24, ms = command.split()[1:]
             return f"press gamepad={word24} ms={ms} until_ms={200 + int(ms)}\nok\n".encode()
@@ -243,6 +245,135 @@ def test_readback_matches_reference_frame(tmp_path: Path) -> None:
     assert result.framebuffer == tmp_path / "run" / "framebuffer.png"
     assert result.framebuffer.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert (tmp_path / "run" / "reference-frame.png").is_file()
+
+
+# the read's time: inside the reference's span or after it ------------------------------------
+
+LATER = _dump(16)  # the design's picture well after DUMP's span (3 whole frames)
+
+
+def _later_frame() -> Picture:
+    return _readback_of(LATER, 10)  # in no frame of DUMP
+
+
+def test_a_read_inside_the_span_that_matches_a_frame_is_exact(tmp_path: Path) -> None:
+    result = checks(tmp_path, FakeFirmware(picture=_readback_of(DUMP, 1), state_ms=0))
+    assert result.framebuffer_match.verdict.kind == "exact"
+    assert result.read.release_ms == 0 and result.read.state_ms == 0
+    assert result.read.latest_clocks(CLOCK_HZ) <= CLOCKS
+
+
+def test_a_read_inside_the_span_that_matches_no_frame_is_a_mismatch(tmp_path: Path) -> None:
+    result = checks(tmp_path, FakeFirmware(picture=_later_frame(), state_ms=0))
+    match = result.framebuffer_match
+    assert match.verdict.kind == "mismatch", match.verdict.detail
+    assert result.read.latest_clocks(CLOCK_HZ) <= CLOCKS
+
+
+def test_a_read_after_the_span_that_matches_no_frame_is_outside_reference(
+    tmp_path: Path,
+) -> None:
+    fw = FakeFirmware(picture=_later_frame(), state_ms=200)
+    result = checks(tmp_path, fw)
+    match = result.framebuffer_match
+    assert match.verdict.kind == "outside_reference"
+    assert "after the reference's span" in match.verdict.detail
+    assert f"spans {CLOCKS}" in match.verdict.detail
+    assert result.read.latest_clocks(CLOCK_HZ) > CLOCKS
+    assert fw.commands[-2:] == ["state", "fb"], "the read's time is asked just before it"
+    # A flagged design's mismatch after the span is not nondeterministic either.
+    flagged = checks(tmp_path, FakeFirmware(picture=_later_frame()), flagged=True)
+    assert flagged.framebuffer_match.verdict.kind == "outside_reference"
+    # ... and an exact read stays exact wherever it was taken.
+    still = checks(tmp_path, FakeFirmware(picture=_readback_of(DUMP, 2), state_ms=5000))
+    assert still.framebuffer_match.verdict.kind == "exact"
+
+
+def test_the_release_is_the_last_rst_n_1_line_before_the_read() -> None:
+    received = (
+        b"state t_ms=0 rst_n=1 source=enable\r\n"
+        b"state t_ms=60000 rst_n=0\n"
+        b"state t_ms=60002 rst_n=1\n"
+        b"state t_ms=60003 gamepad=0xffffff\n"
+    )
+    assert demo_console.last_release_ms(received) == 60002
+    assert demo_console.last_release_ms(b"state t_ms=5 rst_n=0\n") is None
+
+
+def test_the_read_s_latest_clock_is_an_upper_bound() -> None:
+    read = readback.ReadTime(release_ms=10, state_ms=110, wall_s=0.25)
+    # 101 ms (the two millisecond counts) and 250 ms, at 1 MHz
+    assert read.latest_clocks(1_000_000) == 351_000
+    assert read.latest_clocks(Fraction(7_200_000_000, 143)) == -(-351 * 7_200_000_000 // 143_000)
+
+
+def test_cli_run_demo_outside_reference_exits_0_and_says_why(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware(picture=_later_frame()))
+    assert cli.main(argv) == 0
+    out, err = capsys.readouterr()
+    doc = json.loads(out)
+    assert doc["framebuffer"]["verdict"] == "outside_reference"
+    assert doc["framebuffer"]["read"]["state_ms"] == 200
+    assert doc["framebuffer"]["extended"] is None
+    assert "framebuffer: outside_reference: the read may lie after the reference's span" in err
+
+
+def test_cli_run_demo_inside_span_mismatch_exits_1(tmp_path: Path, monkeypatch, capsys) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware(picture=_later_frame(), state_ms=0))
+    assert cli.main(argv) == 1
+    assert json.loads(capsys.readouterr().out)["framebuffer"]["verdict"] == "mismatch"
+
+
+def _fake_simulate(monkeypatch, samples: bytes, calls: list) -> None:
+    def simulate(sources, clocks, out_dir, reset_clocks=10):
+        calls.append((clocks, reset_clocks))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dump = out_dir / "uo_out.bin"
+        dump.write_bytes(samples[:clocks])
+        return dump
+
+    monkeypatch.setattr(longmatch.reference, "simulate", simulate)
+
+
+def test_cli_run_demo_extend_reference_matches_the_later_frame(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    argv, _ = _cli_env(tmp_path, monkeypatch, FakeFirmware(picture=_later_frame()))
+    calls: list = []
+    _fake_simulate(monkeypatch, LATER, calls)
+    assert cli.main([*argv, "--extend-reference"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    fb = doc["framebuffer"]
+    assert fb["verdict"] == "exact", fb["detail"]
+    assert fb["frame"] == 10
+    latest = fb["extended"]["simulated_clocks"]
+    assert calls == [(latest, 10)]
+    assert latest >= 200 * CLOCK_HZ // 1000 > CLOCKS  # up to the read's time
+    assert fb["extended"]["prefix_equals_shared_reference"] is True
+    assert not list((tmp_path / "out").rglob("uo_out.bin")), "the dump is deleted"
+
+
+def test_extend_reference_refuses_a_simulation_that_is_not_the_reference_s(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list = []
+    other = bytearray(LATER)
+    other[100] ^= 0x01
+    _fake_simulate(monkeypatch, bytes(other), calls)
+    found = longmatch.extend_reference(
+        _later_frame(), None, reference(), len(LATER), False, tmp_path / "sim"
+    )
+    assert found.prefix_equal is False
+    assert found.match.verdict.kind == "inconclusive"
+    assert "not the shared reference's" in found.match.verdict.detail
+
+
+def test_extend_reference_leaves_other_verdicts_alone(tmp_path: Path, monkeypatch) -> None:
+    result = checks(tmp_path, FakeFirmware(picture=_later_frame(), state_ms=0))
+    monkeypatch.setattr(longmatch, "extend_reference", lambda *a: pytest.fail("simulated"))
+    assert longmatch.extend(result, None, reference(), False, CLOCK_HZ) is result
 
 
 def test_flagged_design_mismatch_is_nondeterministic(tmp_path: Path) -> None:

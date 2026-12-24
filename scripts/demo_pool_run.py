@@ -61,11 +61,9 @@ import math
 import os
 import re
 import signal
-import struct
 import subprocess
 import sys
 import time
-import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -74,7 +72,7 @@ from tt_harness import cli, demo_build, manifest, pool, verdict
 from tt_harness.boards import arty_demo
 from tt_harness.core.stimulus import RESET_CLOCKS
 from tt_harness.demo.validate import gamepad_bits
-from tt_harness.host import demo_console, readback
+from tt_harness.host import demo_console, longmatch, readback
 from tt_harness.host import run as hw
 from tt_harness.host.broker import (
     BOARDS,
@@ -89,7 +87,7 @@ from tt_harness.host.broker import (
     ClaimStateUnknown,
     warn,
 )
-from tt_harness.host.readback import BlockError, Picture
+from tt_harness.host.readback import BlockError, Picture, read_png
 from tt_harness.tools import REPO
 
 BOARD = "arty"
@@ -216,33 +214,6 @@ STEP_SETTLE_MS = 500  # read it this long after that step started
 PRESS = (("start",),)
 PRESS_MS = 20_000
 _RELEASE = re.compile(rb"^state t_ms=(\d+) rst_n=1 source=enable\r?$", re.MULTILINE)
-
-
-def read_png(path: Path) -> Picture:
-    """A PNG `readback.write_png` wrote, back as the picture it came from."""
-    data = Path(path).read_bytes()
-    pos, idat, size = 8, b"", None
-    while pos < len(data):
-        (length,) = struct.unpack(">I", data[pos : pos + 4])
-        tag, body = data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]
-        if tag == b"IHDR":
-            size = struct.unpack(">II", body[:8])
-        elif tag == b"IDAT":
-            idat += body
-        pos += 12 + length
-    width, height = size
-    raw = zlib.decompress(idat)
-    index = {readback.CHANNEL[c]: c for c in range(4)}
-    pixels = bytearray()
-    stride = 1 + 3 * width
-    for y in range(height):
-        row = raw[y * stride : (y + 1) * stride]
-        if row[0] != 0:
-            raise ValueError(f"{path}: row {y} has PNG filter {row[0]}, not 0")
-        for x in range(width):
-            r, g, b = row[1 + 3 * x : 4 + 3 * x]
-            pixels.append(index[r] << 4 | index[g] << 2 | index[b])
-    return Picture(width, height, bytes(pixels))
 
 
 def changed(a: Picture, b: Picture) -> dict:
@@ -803,13 +774,12 @@ LONG_S = 12  # seconds of the design's time to simulate
 
 def long_match(project_id: str, toolchain: str, k: int, seconds: int = LONG_S) -> dict:
     """The run's first read-back against every frame of a local Verilator simulation of
-    `seconds` of the design's time (`tt_harness.reference.simulate`, the stimulus of the
-    shared reference), whose first `clocks` must equal the shared reference's dump byte for
-    byte. The shared reference spans 6,000,000 clocks, about 14 frames; a moving picture read
-    back seconds after the release is not among them. This says whether it is a later frame
-    of the same simulation. Written to `longmatch-<toolchain>-<k>.json`."""
-    from tt_harness import reference
-
+    `seconds` of the design's time (`tt_harness.host.longmatch.extend_reference`, the one
+    implementation `run-demo --extend-reference` uses too), whose first `clocks` must equal
+    the shared reference's dump byte for byte. The shared reference spans 6,000,000 clocks,
+    about 14 frames; a moving picture read back seconds after the release is not among them.
+    This says whether it is a later frame of the same simulation. Written to
+    `longmatch-<toolchain>-<k>.json`."""
     run_doc = json.loads((work_dir(project_id) / f"run-{toolchain}-{k}.json").read_text())
     if run_doc["framebuffer"]["png"] is None:
         doc = {
@@ -821,32 +791,26 @@ def long_match(project_id: str, toolchain: str, k: int, seconds: int = LONG_S) -
         _write(work_dir(project_id) / f"longmatch-{toolchain}-{k}.json", doc)
         return doc
     ref = verdict.load_reference(verdict.default_reference_dir(), project_id)
-    sources = pool.load_sources(project_id)
-    clocks = ref.clock_hz * seconds
-    out = WORK / "longsim" / project_id
-    began = time.monotonic()
-    dump = reference.simulate(sources, clocks, out)
-    samples = dump.read_bytes()
-    prefix_equal = samples[: ref.clocks] == ref.samples[: ref.clocks]
-    picture = read_png(Path(run_doc["framebuffer"]["png"]))
-    match = readback.framebuffer_match(
-        picture, samples, ref.clock_hz, run_doc["run"]["prescreen_flagged"]
+    found = longmatch.extend_reference(
+        read_png(Path(run_doc["framebuffer"]["png"])),
+        pool.load_sources(project_id),
+        ref,
+        ref.clock_hz * seconds,
+        run_doc["run"]["prescreen_flagged"],
+        WORK / "longsim" / project_id,
     )
-    dump.unlink()  # hundreds of megabytes; the simulation is repeatable
+    match = found.match
     doc = {
         "id": project_id,
         "toolchain": toolchain,
         "load": k,
-        "simulated_clocks": clocks,
-        "prefix_equals_shared_reference": prefix_equal,
-        "shared_reference_clocks": ref.clocks,
+        **longmatch.extension_doc(found),
         "verdict": match.verdict.kind,
         "detail": match.verdict.detail,
         "frame": match.frame,
         "differing_pixels": match.differing_pixels,
         "compared_pixels": match.compared_pixels,
         "frames": match.reference_frames,
-        "seconds": round(time.monotonic() - began, 1),
     }
     _write(work_dir(project_id) / f"longmatch-{toolchain}-{k}.json", doc)
     return doc

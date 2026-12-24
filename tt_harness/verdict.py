@@ -94,7 +94,9 @@ class Reference:
 
 @dataclass(frozen=True)
 class Verdict:
-    kind: Literal["exact", "mismatch", "inconclusive", "nondeterministic"]
+    # outside_reference: a framebuffer read after the reference's span that matches none of
+    # its frames (`tt_harness.host.readback.timed_match`): not checked, not a failure.
+    kind: Literal["exact", "mismatch", "inconclusive", "nondeterministic", "outside_reference"]
     first_diff_clock: int | None
     detail: str
 

@@ -368,6 +368,30 @@ and sets it back before `ok`. A 320 × 240 block takes about 6.7 s at 115200 bau
 [`tt_harness/host/readback.py`](../tt_harness/host/readback.py) decodes the block; a block
 cut short or with a bad CRC is a `BlockError`.
 
+##### The framebuffer verdict
+
+`run-demo` ([`tt_harness/cli.py`](../tt_harness/cli.py)) matches the block against every
+whole frame of the reference's span and keeps the best. Just before `fb` it asks `state`:
+from that `t_ms`, the last `rst_n=1` line's `t_ms` and the wall time to the block, it bounds
+the project clocks from the release to the end of the frame the block holds
+(`readback.ReadTime.latest_clocks`, the read's time; see the
+[`readback.py`](../tt_harness/host/readback.py) docstring, "The read's time").
+
+| Best match | Read's time | Verdict | Exit status |
+| --- | --- | --- | --- |
+| 0 pixels differ | any | `exact` | 0 |
+| some pixels differ | inside the span | `mismatch` | 1 |
+| some pixels differ, design flagged | inside the span | `nondeterministic` | 1 |
+| some pixels differ | not known to be inside the span | `outside_reference` | 0 |
+| no block, or no known mode | any | `inconclusive` | 2 |
+
+`outside_reference` is not checked, and `run-demo` prints why on its console. With
+`--extend-reference`, after the board is released, `run-demo` simulates the design up to the
+read's time ([`tt_harness/host/longmatch.py`](../tt_harness/host/longmatch.py), the code
+[`scripts/demo_pool_run.py`](../scripts/demo_pool_run.py) `longmatch` uses too), checks that
+the simulation begins with the reference's span byte for byte, and gives the verdict of the
+table against all its frames (`inconclusive` when the simulation is not the reference's).
+
 #### `seg`
 
 | Field | Value |

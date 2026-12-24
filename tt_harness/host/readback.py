@@ -41,15 +41,35 @@ finds the frame the board was showing, if the reference has it. 0 differing pixe
 `exact`, more is `mismatch` (`nondeterministic` for a design the pre-screen flagged, as in
 `tt_harness.verdict.compare`); no known mode or no whole frame in the reference is
 `inconclusive`.
+
+The read's time. The reference spans `clocks` project clocks from the release (6,000,000 in
+the pool: about 13 frames, 0.24 s at 25.175 MHz), and a board read is taken later. A moving
+picture read after the span is in no reference frame, and a mismatch there says nothing
+about the design. So `timed_match` keeps `mismatch` (and `nondeterministic`) only for a read
+known to lie wholly inside the span: `ReadTime.latest_clocks`, an upper bound on the project
+clocks from the last release to the end of the frame the capture holds, is at most the
+span's `clocks`. Any other read that matches no frame is `outside_reference`: not a failure,
+not checked. `exact` stays `exact` wherever the read was (a still picture matches any
+frame). The bound (`demo_console.run_checks` measures it): the firmware's `state t_ms` just
+before the `fb` command, less the `t_ms` of the last `rst_n=1` line before it, plus 1 ms for
+the two millisecond counts, plus the wall time from sending that `state` to the first byte
+of the block (the firmware stops the project clock before it sends the block, so the frame
+it holds ended by then; firmware time runs no faster than wall time, on a board or in the
+simulation), times the achieved project clock.
+
+`tt_harness.host.longmatch` extends the reference by simulation up to the read's time, for
+a read outside the span (`run-demo --extend-reference`).
 """
 
 from __future__ import annotations
 
 import bisect
+import math
 import struct
 import zlib
 from collections import Counter
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
 
@@ -150,6 +170,35 @@ def write_png(picture: Picture, path: Path) -> Path:
         + chunk(b"IEND", b"")
     )
     return path
+
+
+def read_png(path: Path) -> Picture:
+    """A PNG `write_png` wrote, back as the picture it came from."""
+    data = Path(path).read_bytes()
+    pos, idat, size = 8, b"", None
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        tag, body = data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]
+        if tag == b"IHDR":
+            size = struct.unpack(">II", body[:8])
+        elif tag == b"IDAT":
+            idat += body
+        pos += 12 + length
+    if size is None:
+        raise ValueError(f"{path}: no IHDR chunk")
+    width, height = size
+    raw = zlib.decompress(idat)
+    index = {CHANNEL[c]: c for c in range(4)}
+    pixels = bytearray()
+    stride = 1 + 3 * width
+    for y in range(height):
+        row = raw[y * stride : (y + 1) * stride]
+        if row[0] != 0:
+            raise ValueError(f"{path}: row {y} has PNG filter {row[0]}, not 0")
+        for x in range(width):
+            r, g, b = row[1 + 3 * x : 4 + 3 * x]
+            pixels.append(index[r] << 4 | index[g] << 2 | index[b])
+    return Picture(width, height, bytes(pixels))
 
 
 # the reference frames ------------------------------------------------------------------------
@@ -385,6 +434,41 @@ def framebuffer_match(
     return FramebufferMatch(
         Verdict(kind, None, detail), index, diff, compared, len(frames), capture
     )
+
+
+@dataclass(frozen=True)
+class ReadTime:
+    """When a framebuffer read was taken (see the module docstring, "The read's time")."""
+
+    release_ms: int  # the firmware's t_ms of the last `rst_n=1` line before the read
+    state_ms: int  # the firmware's t_ms of the `state` asked just before the `fb` command
+    wall_s: float  # wall seconds from sending that `state` to the block's first byte
+
+    def latest_clocks(self, clock_hz: Fraction | int) -> int:
+        """An upper bound on the project clocks from the release to the end of the frame
+        the read holds, at the achieved `clock_hz`."""
+        seconds = Fraction(self.state_ms + 1 - self.release_ms, 1000) + Fraction(self.wall_s)
+        return math.ceil(max(seconds, Fraction(0)) * Fraction(clock_hz))
+
+
+def timed_match(
+    match: FramebufferMatch, read: ReadTime, clock_hz: Fraction | int, span_clocks: int
+) -> FramebufferMatch:
+    """`match`, but a `mismatch` or `nondeterministic` read that is not known to lie wholly
+    inside the reference's `span_clocks` is `outside_reference` (see the module docstring)."""
+    if match.verdict.kind not in ("mismatch", "nondeterministic"):
+        return match
+    latest = read.latest_clocks(clock_hz)
+    if latest <= span_clocks:
+        return match
+    detail = (
+        f"the read may lie after the reference's span: the frame it holds ended by project "
+        f"clock {latest} after the release (t_ms {read.release_ms} to {read.state_ms}, and "
+        f"{read.wall_s:.3f} s to the block), the reference spans {span_clocks}; no reference "
+        f"frame matches it ({match.verdict.detail}), and that is not checked "
+        "(run-demo --extend-reference simulates up to the read)"
+    )
+    return replace(match, verdict=Verdict("outside_reference", None, detail))
 
 
 def best_frame(match: FramebufferMatch, ref_samples: bytes, width: int, height: int) -> Picture:

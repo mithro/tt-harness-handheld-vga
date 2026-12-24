@@ -29,11 +29,13 @@ it is `pending` or `no_signal`, for `MODE_WAIT_S`: the firmware's first report m
 before the design's first frame), the result of the firmware's boot at-speed check
 (`atspeed N`, N the reference's `clocks`, the whole span; the build ran it with the
 `atspeed_clocks` it was given, and a build of another N is `inconclusive` without asking),
-and the framebuffer. The at-speed verdict is `tt_harness.verdict.compare_crc` (`exact` when
-the board's CRC equals the CRC of the first N reference bytes). The framebuffer is written
-as a PNG and matched with `tt_harness.host.readback.framebuffer_match`, but only when the
-board shows a known mode with the reference's capture settings (`capture_difference`; else
-`inconclusive` with both). A check the console could not finish (an `error` answer, no
+and `state` and the framebuffer (the `state` gives the read's time). The at-speed verdict
+is `tt_harness.verdict.compare_crc` (`exact` when the board's CRC equals the CRC of the
+first N reference bytes). The framebuffer is written as a PNG and matched with
+`tt_harness.host.readback.framebuffer_match`, but only when the board shows a known mode
+with the reference's capture settings (`capture_difference`; else `inconclusive` with
+both); a read that matches no frame and is not known to lie inside the reference's span is
+`outside_reference` (`readback.timed_match`). A check the console could not finish (an `error` answer, no
 answer in time, a truncated block, a bad CRC) is `inconclusive` with the reason; `seg`,
 `state` and `mode` are facts the run needs, and failing to get them is a
 `ConsoleError`.
@@ -42,12 +44,13 @@ answer in time, a truncated block, a bad CRC) is `inconclusive` with the reason;
 from __future__ import annotations
 
 import dataclasses
+import re
 import time
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from tt_harness.demo.validate import gamepad_bits
 from tt_harness.demo_build import DemoBuildResult
@@ -56,6 +59,9 @@ from tt_harness.host.readback import BlockError, FramebufferMatch, Picture
 from tt_harness.soc import core
 from tt_harness.soc.limits import COMMAND_MAX, MAX_MS, atspeed_limit_ms
 from tt_harness.verdict import Reference, Verdict, compare_crc
+
+if TYPE_CHECKING:
+    from tt_harness.host.longmatch import Extension
 
 BAUD = core.UART_BAUD
 BOOT_TIMEOUT_S = 30.0  # configuration to `demo ok`: the parse of the largest demo.json
@@ -274,6 +280,7 @@ class Console:
         self.time_scale = time_scale
         self.received = bytearray(received)
         self._buf = bytearray(received)
+        self.block_at: float | None = None  # time.monotonic() at the last fb block's start
 
     def deadline(self, timeout_s: float) -> float:
         """The `time.monotonic()` at which `timeout_s` of the firmware's time has passed."""
@@ -454,8 +461,11 @@ class Console:
     def fb(self, timeout_s: float) -> Picture:
         """The framebuffer; `BlockError` for a block cut short or damaged."""
         deadline = self.deadline(timeout_s)
+        self.block_at = None
         self._send("fb", deadline)
         head = self._take(len(readback.MAGIC), deadline)
+        if head == readback.MAGIC:
+            self.block_at = time.monotonic()
         if head != readback.MAGIC:
             # Not a block: an error answer, or something the protocol does not have.
             self._buf[:0] = head
@@ -551,6 +561,17 @@ def _match(
     return readback.framebuffer_match(picture, span, clock_hz, build.prescreen_flagged)
 
 
+# A release of the design's reset: the boot's (`source=enable`) or the runner's, at the end
+# of a pass (no source).
+_RELEASE = re.compile(rb"^state t_ms=(\d+) rst_n=1(?: source=\w+)?\r?$", re.MULTILINE)
+
+
+def last_release_ms(received: bytes) -> int | None:
+    """The `t_ms` of the last release line in what the console received, or None."""
+    found = _RELEASE.findall(received)
+    return int(found[-1]) if found else None
+
+
 @dataclass(frozen=True)
 class DemoRunResult:
     project: str
@@ -565,6 +586,8 @@ class DemoRunResult:
     framebuffer: Path | None  # the read-back as a PNG; None when there was no usable block
     framebuffer_match: FramebufferMatch
     console_log: Path  # every byte the console sent
+    read: readback.ReadTime | None = None  # when the framebuffer was read; None if it was not
+    extended: Extension | None = None  # with run-demo --extend-reference
 
 
 def _inconclusive(detail: str) -> Verdict:
@@ -623,6 +646,7 @@ def run_checks(
         mode = None
         crc = None
         png = None
+        read = None
         if not boot.ok:
             why = f"the firmware refused demo.json at boot: {'; '.join(boot.errors)}"
             atspeed = _inconclusive(why)
@@ -648,11 +672,18 @@ def run_checks(
                     atspeed = _inconclusive(f"the at-speed check gave no CRC: {e}")
                 else:
                     atspeed = _atspeed_verdict(boot.check, n, crc, None, span, build)
+            # The read's time: `state` just before `fb`, and the wall time to the block.
+            asked = time.monotonic()
+            before = console.state(COMMAND_TIMEOUT_S)
+            release_ms = last_release_ms(bytes(console.received))
             try:
                 picture = console.fb(fb_timeout_s(boot.fb_width, boot.fb_height))
             except (ConsoleError, BlockError) as e:
                 match = readback.unusable(f"no usable framebuffer: {e}")
             else:
+                if release_ms is None:
+                    raise ConsoleError("no release line (`state ... rst_n=1`) before the read")
+                read = readback.ReadTime(release_ms, before.t_ms, console.block_at - asked)
                 if (picture.width, picture.height) != (boot.fb_width, boot.fb_height):
                     match = readback.unusable(
                         f"the block is {picture.width}x{picture.height}, the build's "
@@ -661,6 +692,7 @@ def run_checks(
                 else:
                     png = readback.write_png(picture, out_dir / PNG_NAME)
                     match = _match(picture, mode, span, reference.clock_hz, build)
+                    match = readback.timed_match(match, read, build.achieved_clock_hz, n)
                     if match.frame is not None:
                         readback.write_png(
                             readback.best_frame(match, span, picture.width, picture.height),
@@ -681,6 +713,7 @@ def run_checks(
         framebuffer=png,
         framebuffer_match=match,
         console_log=log,
+        read=read,
     )
 
 
