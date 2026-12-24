@@ -24,7 +24,8 @@ sys -> project, each source a direct `sys` flip-flop owned by the slot:
   `MultiBitCrossing` (toggle handshake, `hold` register stable while the request crosses;
   see `cdc.py`, which also gives the worst-case latency), so the project always holds the
   four fields of one word ("The control word" below). No control crosses as a separate bit.
-- `gamepad_buttons` (24 bits, `buttons_x`): its own `MultiBitCrossing`.
+- `gamepad_buttons` (24 bits, `buttons_x`): its own `MultiBitCrossing`, powering up at
+  `NO_CONTROLLER` (all ones) on both sides, as the `gamepad_buttons` CSR does.
 - reset request (`rst_req`; a `sys` flop whose value after a `sys` reset is "asserted"): the
   asynchronous clear of the reset chain (below). The clear pin sees a glitch-free flip-flop
   output.
@@ -188,6 +189,8 @@ ALIVE_DIVIDE = 4  # project clocks per flip of the alive toggle
 # The control word (`ctl_x`): bit positions.
 CTL_RELEASE, CTL_ENA, CTL_GAMEPAD, CTL_UI_IN = 0, 1, 2, 3
 CTL_BITS = CTL_UI_IN + 8
+# The 24 gamepad bits of two empty sockets (all ones): the power-up value of `buttons_x`.
+NO_CONTROLLER = 0xFFFFFF
 
 
 class ProjectSlot(Module):
@@ -209,7 +212,8 @@ class ProjectSlot(Module):
         self.rst_n = Signal()
         self.ui_in = Signal(8)
         self.gamepad_enable = Signal()
-        self.gamepad_buttons = Signal(24)
+        # Powers up as no controller, as the CSR does (`soc.core.GamepadCSR`).
+        self.gamepad_buttons = Signal(24, reset=NO_CONTROLLER)
         self.clock_enable = Signal()
         self.locked = Signal()
         self.clock_running = Signal()
@@ -245,7 +249,7 @@ class ProjectSlot(Module):
 
         # The control word and the gamepad buttons: one handshake each.
         self.submodules.ctl_x = ctl_x = MultiBitCrossing(CTL_BITS)
-        self.submodules.buttons_x = MultiBitCrossing(24)
+        self.submodules.buttons_x = MultiBitCrossing(24, reset=NO_CONTROLLER)
 
         # sys registers that are the sources of the other crossings. The reset request is
         # set by `rst_n` low at once, and cleared only when the control word the project

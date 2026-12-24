@@ -57,7 +57,7 @@ from tt_harness.core.atspeed import AtSpeedCheck
 from tt_harness.core.audio import AudioFilter
 from tt_harness.core.cdc import MultiBitCrossing
 from tt_harness.core.sevenseg import SevenSegSampler
-from tt_harness.core.slot import ProjectSlot
+from tt_harness.core.slot import NO_CONTROLLER, ProjectSlot
 from tt_harness.core.vga import PIXEL_BITS, Framebuffer, VgaCapture, VgaTiming
 from tt_harness.demo.validate import DemoError, Entry, parse
 from tt_harness.soc import limits
@@ -377,7 +377,7 @@ class GamepadCSR(LiteXModule, AutoCSR):
         )
         self._buttons = CSRStorage(
             24,
-            reset=0xFFFFFF,
+            reset=NO_CONTROLLER,
             description=(
                 "The 24 bits each gamepad frame sends, bit n sent n-th"
                 " (`tt_harness.demo.validate.gamepad_bits`): bits 23:12 the first controller,"
