@@ -26,9 +26,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from migen import Signal
 from test_demo_model import expected_events
 
 from tt_harness.core import vga
+from tt_harness.core.slot import ProjectSlot
 from tt_harness.demo import model, validate
 from tt_harness.demo.model import Event
 from tt_harness.soc import core, firmware, limits
@@ -701,6 +703,21 @@ def test_vga_classify_matches_python_across_the_mode_table(host: Path) -> None:
     rows = sum(len(spec.dividers) for spec in vga.MODES)
     assert matched >= rows * 45, (matched, len(lines))  # the clock sweep and the fits
     assert len(lines) - matched >= rows * 10  # and the refusals
+
+
+def test_the_clock_line_prints_the_whole_64_bit_numerator(host: Path) -> None:
+    """The `clock` line's `achieved_num` (`firmware/main.c`, `report_clock`) goes through
+    `text_u64`: at 50,350,000 Hz (the divider-2 640x480 rate) the achieved clock is
+    7200000000/143 Hz, a numerator over 2**32 that a 32-bit print would cut to 2905032704."""
+    num, den = core.achieved_clock(ProjectSlot(None, Signal(), 100_000_000, 50_350_000))
+    assert (num, den) == (7_200_000_000, 143)
+    assert num >= 2**32
+    for value in (0, 9, 10, 2**32 - 1, 2**32, num, 2**64 - 1):
+        done = subprocess.run([str(host), "u64", str(value)], capture_output=True, check=False)
+        assert done.returncode == 0 and done.stderr == b""
+        assert done.stdout == f"{value}\n".encode()
+    main = (FIRMWARE / "main.c").read_text()
+    assert "text_u64(t, num);" in main and "(uint32_t)num" not in main
 
 
 def test_isprintable_is_pythons_for_every_code_point(host: Path) -> None:

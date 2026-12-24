@@ -120,7 +120,7 @@ static void report_clock(uint32_t now) {
     text_str(t, " hz=");
     text_u32(t, clock_hz_requested);
     text_str(t, " achieved_num=");
-    text_u32(t, (uint32_t)num);  // below 2**32 for every clock the slot can make
+    text_u64(t, num);  // over 2**32 for some clocks: 50,350,000 Hz is 7200000000/143
     text_str(t, " achieved_den=");
     text_u32(t, info_clock_hz_den_read());
     text_str(t, " locked=");

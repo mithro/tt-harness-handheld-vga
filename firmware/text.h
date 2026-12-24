@@ -22,6 +22,7 @@ void text_char(struct text *t, char c);
 void text_mem(struct text *t, const char *s, size_t n);
 void text_str(struct text *t, const char *s);
 void text_u32(struct text *t, uint32_t v);
+void text_u64(struct text *t, uint64_t v);
 void text_i32(struct text *t, int32_t v);
 // `digits` hexadecimal digits (lower case), with no prefix.
 void text_hex(struct text *t, uint32_t v, int digits);

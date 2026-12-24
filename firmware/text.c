@@ -37,6 +37,16 @@ void text_u32(struct text *t, uint32_t v) {
     while (n) text_char(t, digits[--n]);
 }
 
+void text_u64(struct text *t, uint64_t v) {
+    char digits[20];
+    int n = 0;
+    do {
+        digits[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n) text_char(t, digits[--n]);
+}
+
 void text_i32(struct text *t, int32_t v) {
     if (v < 0) {
         text_char(t, '-');

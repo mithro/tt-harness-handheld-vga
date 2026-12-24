@@ -11,6 +11,7 @@
 //                                        and at UNTIL_MS: every hal write as "T kind value"
 //                                        (T: the runner's nominal time of the write) and
 //                                        every logged line as "log LINE"
+//     host u64 N                         N (decimal, below 2**64) printed by text_u64
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,6 +143,14 @@ int main(int argc, char **argv) {
                 start = -1;
             }
         }
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "u64") == 0) {
+        char buf[32];
+        struct text t;
+        text_init(&t, buf, sizeof buf);
+        text_u64(&t, strtoull(argv[2], NULL, 10));
+        printf("%s\n", buf);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "classify") == 0) {
