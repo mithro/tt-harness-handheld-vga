@@ -57,16 +57,35 @@ def test_slow_tests_run_only_when_asked_for(run_slow: bool, expr: str, selected:
         assert slow.markers[0].kwargs["reason"] == "slow: run with --run-slow"
 
 
+class _Node:
+    def __init__(self, *markers) -> None:
+        self.own_markers = list(markers)
+
+
 class _Marked:
-    def __init__(self, *names: str) -> None:
+    """A test with markers `names`, in a module with markers `module`."""
+
+    def __init__(self, *names: str, module: _Node | None = None) -> None:
         self.names = names
-        self.markers: list = []
+        self.module = module or _Node()
+        self.own_markers: list = []
+
+    def listchain(self) -> list:
+        return [self.module, self]
 
     def get_closest_marker(self, name: str):
+        for node in (self, self.module):
+            for m in node.own_markers:
+                if m.name == name:
+                    return m
         return object() if name in self.names else None
 
     def add_marker(self, marker) -> None:
-        self.markers.append(marker)
+        self.own_markers.append(marker.mark)
+
+    @property
+    def markers(self) -> list:
+        return [*self.module.own_markers, *self.own_markers]
 
 
 def test_every_fpga_test_is_in_the_one_xdist_group() -> None:
@@ -76,6 +95,22 @@ def test_every_fpga_test_is_in_the_one_xdist_group() -> None:
     conftest.pytest_collection_modifyitems(_Config(run_slow=True), items)
     groups = [[m.args for m in i.markers if m.name == "xdist_group"] for i in items]
     assert groups == [[("fpga",)], [("fpga",)], [("fpga",)], []]
+
+
+def test_a_test_in_another_group_is_moved_into_the_fpga_group_alone() -> None:
+    """pytest-xdist joins a test's group names: `work-sources` kept beside `fpga` would make
+    the group `fpga_work-sources`, run on a second worker beside the `fpga` one."""
+    work = pytest.mark.xdist_group("work-sources").mark
+    module = _Node(work)  # `pytestmark` of a module: shared by its tests
+    items = [
+        _Marked("toolchain", module=module),
+        _Marked(module=module),  # not an FPGA test, but in the module's group
+        _Marked("vivado"),
+    ]
+    items[2].own_markers.append(work)  # a decorator on the test itself
+    conftest.one_fpga_group(items)
+    groups = [[m.args for m in i.markers if m.name == "xdist_group"] for i in items]
+    assert groups == [[("fpga",)], [("fpga",)], [("fpga",)]]
 
 
 def test_loadgroup_is_the_default_distribution() -> None:

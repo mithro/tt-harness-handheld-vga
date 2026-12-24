@@ -13,7 +13,10 @@ Tests marked `toolchain` or `vivado` build with the FPGA tools. Under xdist they
 in one group, `xdist_group("fpga")`, and pyproject's `addopts` makes `--dist loadgroup` the
 default, so one worker runs them one after the other: one FPGA build at a time, whatever
 `-n` is (the global constraint, and the cause of the clock-build race when two workers
-built into one directory).
+built into one directory). A test in another group (`work-sources`, the tests that fetch
+into the shared `work/sources` cache) is moved into `fpga` too: pytest-xdist joins all of a
+test's group names into one, so an FPGA test that kept `work-sources` would be in a group
+of its own, `fpga_work-sources`, on a second worker.
 """
 
 from __future__ import annotations
@@ -56,12 +59,26 @@ FPGA_GROUP = "fpga"
 FPGA_MARKERS = ("toolchain", "vivado")
 
 
+def one_fpga_group(items: list[pytest.Item]) -> None:
+    """Put every FPGA test, and every test already in an xdist group, in `FPGA_GROUP` and in
+    no other group."""
+    chosen = [
+        item
+        for item in items
+        if item.get_closest_marker("xdist_group") is not None
+        or any(item.get_closest_marker(m) for m in FPGA_MARKERS)
+    ]
+    # Decided for all first: a module's markers are shared by its tests.
+    for item in chosen:
+        for node in item.listchain():
+            node.own_markers[:] = [m for m in node.own_markers if m.name != "xdist_group"]
+        item.add_marker(pytest.mark.xdist_group(FPGA_GROUP))
+
+
 # First, so every later hook sees the group (pytest-xdist reads it after collection).
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    for item in items:
-        if any(item.get_closest_marker(m) for m in FPGA_MARKERS):
-            item.add_marker(pytest.mark.xdist_group(FPGA_GROUP))
+    one_fpga_group(items)
     if not slow_selected(config):
         skip_slow = pytest.mark.skip(reason=SLOW_REASON)
         for item in items:
