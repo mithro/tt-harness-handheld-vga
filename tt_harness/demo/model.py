@@ -114,7 +114,8 @@ def _play_steps(entry: Entry, emit) -> None:
                 send()
             elif isinstance(step, WaitMs):
                 t += step.ms
-        # out of steps: reset the project, then start over
+        # The pass is over: a reset pulse of RESET_MS, then the next pass from the first step
+        # (ui_in keeps its last value; the last gamepad report is sent again).
         emit(t, "rst_n", 0)
         t += RESET_MS
         emit(t, "rst_n", 1)
