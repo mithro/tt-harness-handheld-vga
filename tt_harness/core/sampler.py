@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sampler for a Tiny Tapeout project's `uo_out`."""
+"""Sampler for a Tiny Tapeout project's `uo_out`.
+
+`UoSampler` matches [`rtl/vgacap_uo_sampler.py`](https://github.com/mithro/vgacap/blob/main/rtl/vgacap_uo_sampler.py)
+(`VgacapUoSampler`) in [vgacap](https://github.com/mithro/vgacap) at the commit in
+`VGACAP_COMMIT`, contributed in [PR #104](https://github.com/mithro/vgacap/pull/104). The two
+have the same ports, reset values, timing, 32-bit wrapping count and width check.
+"""
 
 from __future__ import annotations
 
 from migen import If, Module, Signal
+
+VGACAP_COMMIT = "a3777734b0b93db11e55122d1dd80d631e1b894e"
 
 
 class UoSampler(Module):
