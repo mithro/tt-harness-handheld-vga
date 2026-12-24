@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import re
+
 from migen import If, Module, Signal
 from migen.sim import run_simulation
 
+from tt_harness.core import sampler
 from tt_harness.core.sampler import UoSampler
 
 CYCLES = 60
@@ -75,13 +78,7 @@ def test_count_equals_number_of_strobes() -> None:
         assert trace[c]["count"] == sum(t["strobe"] for t in trace[:c]), f"cycle {c}"
 
 
-def test_vgacap_commit_recorded_once_in_each_link() -> None:
-    import re
-
-    from tt_harness.core import sampler
-
+def test_vgacap_commit_is_full_hex_and_only_written_once() -> None:
     assert re.fullmatch(r"[0-9a-f]{40}", sampler.VGACAP_COMMIT)
     assert sampler.__doc__ is not None
-    # The docstring links the file and the commit, both at the one recorded commit.
-    assert sampler.__doc__.count(sampler.VGACAP_COMMIT) == 3
-    assert set(re.findall(r"[0-9a-f]{40}", sampler.__doc__)) == {sampler.VGACAP_COMMIT}
+    assert not re.search(r"[0-9a-f]{40}", sampler.__doc__)
