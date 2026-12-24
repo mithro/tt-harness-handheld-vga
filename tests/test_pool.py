@@ -172,6 +172,23 @@ def test_shared_reference_of_another_commit_is_an_error(one_pool) -> None:
         pool._shared_reference(one_pool["sources"], CLOCKS)
 
 
+@pytest.mark.parametrize("name", ["reference.json", "reference-fail.json"])
+@pytest.mark.parametrize("kind", ["directory", "dangling symlink"])
+def test_a_shared_reference_that_is_not_a_file_is_an_error(one_pool, name, kind) -> None:
+    d = one_pool["shared"] / ID / "ideal"
+    d.mkdir(parents=True)
+    if kind == "directory":
+        (d / name).mkdir()
+    else:
+        (d / name).symlink_to(d / "nowhere.json")
+    with pytest.raises(verdict.ReferenceInvalid, match="not a file"):
+        pool._shared_reference(one_pool["sources"], CLOCKS)
+
+
+def test_no_shared_reference_is_none(one_pool) -> None:
+    assert pool._shared_reference(one_pool["sources"], CLOCKS) is None
+
+
 # pool-sim sub-command -----------------------------------------------------------------
 
 

@@ -95,10 +95,20 @@ def _write(path: Path, doc: dict) -> None:
 
 
 def _shared_reference(sources: Sources, clocks: int) -> tuple[bytes, Path] | None:
-    """The first `clocks` samples of the shared reference and its path; None if there is none."""
+    """The first `clocks` samples of the shared reference and its path; None if there is none.
+
+    Nothing at either name (`reference.json`, `reference-fail.json`) is "none". Anything else
+    there that is not a file (a directory, a dangling symlink) is `verdict.ReferenceInvalid`,
+    never "none"."""
     project = sources.project
     path = verdict.reference_path(verdict.default_reference_dir(), project.id)
-    if not path.is_file() and not path.with_name("reference-fail.json").exists():
+    fail = path.with_name("reference-fail.json")
+    for p in (path, fail):
+        if (p.exists() or p.is_symlink()) and not p.is_file():
+            raise verdict.ReferenceInvalid(
+                f"{project.id}: {p} is not a file (a directory or a dangling symlink)"
+            )
+    if not path.is_file() and not fail.is_file():
         return None  # a failed reference is not "none": load_reference says why
     ref = verdict.load_reference(verdict.default_reference_dir(), project.id)
     verdict.check_matches(ref, project, RESET_CLOCKS)
